@@ -1,0 +1,22 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.env
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+
+# Capture artifacts
+captures/
+*.jsonl
+*.csv
+*.pklg
+!tests/fixtures/*.jsonl
+
+.DS_Store
+.idea/
+.vscode/

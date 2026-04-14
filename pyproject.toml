@@ -1,0 +1,37 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "bd380"
+version = "0.0.1"
+description = "Data logger for the SkyRC BD380 battery discharger/analyzer"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "bleak>=0.22",
+    "typer>=0.12",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
+    "ruff>=0.5",
+]
+gui = [
+    "PySide6>=6.6",
+    "pyqtgraph>=0.13",
+]
+
+[project.scripts]
+bd380 = "bd380.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["bd380"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
