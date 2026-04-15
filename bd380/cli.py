@@ -46,28 +46,97 @@ def scan_cmd(
 def log_cmd(
     address: str = typer.Option(..., "--address", "-a", help="BLE address/UUID."),
     out: Path = typer.Option(Path("session.jsonl"), "--out", "-o", help="Output path."),
+    interval: float = typer.Option(1.0, "--interval", "-i", help="Poll interval in seconds."),
+    current: float = typer.Option(None, "--current", "-c", help="Start discharge at this current (A)."),
+    cutoff: float = typer.Option(10.5, "--cutoff", help="Cutoff voltage (V)."),
 ) -> None:
-    """Connect to a BD380 and record samples until Ctrl-C."""
+    """Connect to a BD380 and record samples until Ctrl-C.
+
+    If --current is specified, starts a discharge automatically.
+    Otherwise just monitors (you can start manually on the device or use 'bd380 start').
+    """
 
     async def _run() -> None:
         typer.echo(f"Connecting to {address}...")
-        async with BD380(address) as dev, Recorder(out) as rec:
-            typer.echo(f"Recording to {rec.jsonl_path} (+ {rec.csv_path.name}). Ctrl-C to stop.")
-            count = 0
-            try:
-                async for sample in dev.stream():
-                    rec.write(sample)
-                    count += 1
-                    if count % 10 == 0:
-                        typer.echo(f"  {count} samples...")
-            except asyncio.CancelledError:
-                pass
-            typer.echo(f"Wrote {count} samples.")
+        async with BD380(address) as dev:
+            typer.echo("Initializing device...")
+            await dev.init()
+
+            # Start discharge if requested
+            if current is not None:
+                typer.echo(f"Starting discharge: {current}A, cutoff {cutoff}V...")
+                if await dev.start_discharge(current_A=current, cutoff_V=cutoff):
+                    typer.echo("Discharge started.")
+                else:
+                    typer.echo("Warning: No ack from device, discharge may not have started.")
+
+            async with Recorder(out) as rec:
+                typer.echo(f"Recording to {rec.jsonl_path} (+ {rec.csv_path.name}). Ctrl-C to stop.\n")
+                count = 0
+                try:
+                    async for sample in dev.poll_stream(interval=interval):
+                        rec.write(sample)
+                        count += 1
+                        # Print live status
+                        state_str = "DISCH" if sample.state == 1 else "IDLE "
+                        typer.echo(
+                            f"\r[{sample.t:6.1f}s] {state_str} "
+                            f"V={sample.voltage_mV/1000:.3f}V "
+                            f"I={sample.current_mA:4d}mA "
+                            f"cap={sample.capacity_mAh:5d}mAh "
+                            f"T={sample.temp_C}°C",
+                            nl=False,
+                        )
+                except asyncio.CancelledError:
+                    pass
+                typer.echo(f"\n\nWrote {count} samples.")
 
     try:
         asyncio.run(_run())
     except KeyboardInterrupt:
         typer.echo("\nStopped.")
+
+
+@app.command("start")
+def start_cmd(
+    address: str = typer.Option(..., "--address", "-a", help="BLE address/UUID."),
+    current: float = typer.Option(1.5, "--current", "-c", help="Discharge current (A)."),
+    cutoff: float = typer.Option(10.5, "--cutoff", help="Cutoff voltage (V)."),
+) -> None:
+    """Start a discharge on the BD380."""
+
+    async def _run() -> None:
+        typer.echo(f"Connecting to {address}...")
+        async with BD380(address) as dev:
+            typer.echo("Initializing device...")
+            await dev.init()
+            typer.echo(f"Starting discharge: {current}A, cutoff {cutoff}V...")
+            if await dev.start_discharge(current_A=current, cutoff_V=cutoff):
+                typer.echo("Discharge started successfully.")
+            else:
+                typer.echo("Failed to start discharge (no ack).", err=True)
+                raise typer.Exit(1)
+
+    asyncio.run(_run())
+
+
+@app.command("stop")
+def stop_cmd(
+    address: str = typer.Option(..., "--address", "-a", help="BLE address/UUID."),
+) -> None:
+    """Stop the current discharge on the BD380."""
+
+    async def _run() -> None:
+        typer.echo(f"Connecting to {address}...")
+        async with BD380(address) as dev:
+            typer.echo("Sending stop command...")
+            if await dev.stop_discharge():
+                typer.echo("Discharge stopped.")
+            else:
+                typer.echo("Failed to stop discharge (no ack).", err=True)
+                raise typer.Exit(1)
+
+    asyncio.run(_run())
 
 
 if __name__ == "__main__":

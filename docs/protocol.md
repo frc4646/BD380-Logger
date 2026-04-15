@@ -4,75 +4,105 @@ Living document. Update as bytes are decoded. Timestamp entries so we can trace 
 
 ## Status
 
-- [ ] GATT service/characteristic UUIDs confirmed
-- [ ] Advertising name / identification pattern known
-- [ ] Frame header/length confirmed
-- [ ] Channel-data frame fields mapped
-- [ ] Command codes enumerated
-- [ ] Checksum formula confirmed
+- [x] GATT service/characteristic UUIDs confirmed (2026-04-15)
+- [x] Advertising name / identification pattern known (2026-04-15)
+- [x] Frame header/length confirmed (2026-04-15)
+- [x] Status frame fields mapped (2026-04-15)
+- [x] Command codes enumerated (2026-04-15)
+- [ ] Checksum formula confirmed (non-standard, varies by command)
 
-## Working hypothesis (unverified — inherited from MC3000)
+## Confirmed Protocol Details
 
-| Item | Guess | Source |
+| Item | Value | Source |
 |---|---|---|
-| Service UUID | `0000ffe0-0000-1000-8000-00805f9b34fb` | SkyRC family pattern |
-| Char UUID (notify+write) | `0000ffe1-0000-1000-8000-00805f9b34fb` | SkyRC family pattern |
-| Frame length | 20 bytes | MC3000 |
-| Header byte | `0x0F` | MC3000 |
-| Checksum | `sum(bytes[0:19]) & 0xFF` at byte 19 | MC3000 |
-| Read channel data cmd | `0x55` | MC3000 (may not apply) |
-| Read firmware cmd | `0x57` | MC3000 (known buggy checksum) |
+| Service UUID | `0000ffe0-0000-1000-8000-00805f9b34fb` | PacketLogger capture, confirmed |
+| Char UUID (notify+write) | `0000ffe1-0000-1000-8000-00805f9b34fb` | PacketLogger capture, confirmed |
+| Frame format | Variable length | PacketLogger capture |
+| Header byte | `0x0F` | PacketLogger capture |
+| Length field | `byte[1]` = total frame length - 2 | PacketLogger capture |
+| Checksum | Non-standard, varies by cmd | See notes below |
 
-## Observations
-
-_(fill in after `scripts/probe.py` runs)_
-
-### Advertising
-
-- Address:
-- Name:
-- Advertised service UUIDs:
-- Manufacturer data:
-
-### GATT table
+### Frame Format
 
 ```
-# paste `service …` / `  char …` lines from scripts/probe.py output
+byte 0       : 0x0F (header)
+byte 1       : frame length (total bytes - 2, i.e. excludes header and length byte)
+byte 2       : command code
+bytes 3..n-1 : payload
+byte n       : checksum (algorithm varies)
 ```
 
-### Notifications captured
+### Command Codes
 
-```
-# first ~30 lines of hex from scripts/probe.py with device idle
-```
+| Code | Name | Description |
+|---|---|---|
+| `0x71` | POLL_STATUS | Request current status (36-byte response) |
+| `0x70` | START_DISCHARGE | Start a discharge session |
+| `0xFE` | STOP | Stop current operation |
+| `0x74` | SETTINGS | Device settings |
+| `0x65` | UNKNOWN | Sent during init sequence |
+| `0x57` | FIRMWARE | Firmware info query |
 
-```
-# first ~30 lines with a discharge running at known setpoints
-# (record the BD380 on-screen values at the moment each line was captured)
-```
+### Initialization Sequence
 
-### Field mapping (once decoded)
+The SkyCharger app sends this sequence after connecting before polling:
+1. `0f041357015e` — Firmware query (cmd 0x57)
+2. `0f0365007e` — Unknown (cmd 0x65)
+3. `0f0374008d` — Settings (cmd 0x74)
 
-| Byte offset | Width | Endian | Scale | Field | Notes |
+Then polling (cmd 0x71) works.
+
+### Poll Command (0x71)
+
+Request: `0f0471000071` (hardcoded, checksum is just cmd byte)
+
+Response: 36 bytes total (34-byte length field, 32-byte payload)
+
+## Advertising
+
+- Address: `39EC546F-B9A4-54BD-174E-EDFCB431DBA9` (macOS UUID format)
+- Name: `#Discharger-EA32` (last 4 chars may be device-specific)
+- Advertised service UUIDs: `0000ffe0-...`
+
+## Status Frame Field Mapping (cmd 0x71 response)
+
+Payload offsets (0-indexed from byte 3 of full frame):
+
+| Offset | Width | Endian | Scale | Field | Notes |
 |---|---|---|---|---|---|
-| | | | | voltage_mV | |
-| | | | | current_mA | |
-| | | | | capacity_mAh | |
-| | | | | energy_mWh | |
-| | | | | temp_C | |
-| | | | | internal_mOhm | |
-| | | | | channel | |
+| 1 | 1 | - | - | state | 0x01=discharging, 0x02=idle |
+| 3-4 | 2 | BE | ÷10 | setpoint_A | Current setpoint in 0.1A units |
+| 6-7 | 2 | BE | ÷10 | cutoff_V | Cutoff voltage in 0.1V units |
+| 12-13 | 2 | BE | ×10 | voltage_mV | Battery voltage in 0.01V units |
+| 14-15 | 2 | BE | - | current_mA | Discharge current in mA |
+| 16-17 | 2 | BE | - | capacity_mAh | Discharged capacity in mAh |
+| 20-21 | 2 | BE | - | resistance_mOhm | Internal resistance (maybe 0.1mΩ?) |
+| 22 | 1 | - | - | temp_C | Temperature in °C |
+| 28-29 | 2 | BE | - | elapsed_s | Elapsed time in seconds |
+| 30-31 | 2 | BE | - | energy_mWh | Discharged energy in mWh |
 
-## Sniffing the iPhone (fallback)
+### Example Frames
 
-1. Install the Bluetooth debug profile on the iPhone running SkyCharger: <https://developer.apple.com/bug-reporting/profiles-and-logs/> (Bluetooth).
-2. Reboot the phone. Connect to the Mac.
-3. Run Apple's **PacketLogger** (Additional Tools for Xcode).
-4. Start capture → pair BD380 in SkyCharger → run a discharge → stop capture.
-5. Save `.pklg`; open in PacketLogger or Wireshark.
-6. Filter to the BD380's connection handle. Extract GATT writes (host → device) and notifications (device → host). Annotate into the table above.
+**Idle state** (setpoint 1.5A, cutoff 10.5V, battery at 12.39V, 20°C):
+```
+0f2271000200000f0000690000384004d70000000000000000141500010000000e002ba1
+```
+
+**Discharging** (1.5A setpoint, 149mA actual, 184mAh discharged):
+```
+0f2271000100000f0000690000384004d0009500b80000383b1315000000000002002b4b
+```
+
+## Checksum Notes
+
+The BD380 uses a non-standard checksum that varies by command:
+- For the poll command `0x71`, the checksum byte is simply `0x71` (the command byte itself)
+- For other commands, it may be `sum(bytes) & 0xFF` or something else
+
+We hardcode the exact poll command bytes from the capture and skip checksum validation on responses.
 
 ## References
 
 - `kroimon/skyrc-ble` — <https://github.com/kroimon/skyrc-ble>
 - `kolinger/skyrc-mc3000` — <https://github.com/kolinger/skyrc-mc3000> (see `mc3000ble.py` for command table)
+- PacketLogger captures from SkyCharger iOS app (2026-04-15)

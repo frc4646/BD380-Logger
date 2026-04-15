@@ -13,14 +13,16 @@ from .protocol import Sample
 
 CSV_FIELDS = [
     "t",
-    "channel",
+    "state",
     "voltage_mV",
     "current_mA",
     "capacity_mAh",
     "energy_mWh",
     "temp_C",
-    "internal_mOhm",
-    "raw_hex",
+    "resistance_mOhm",
+    "elapsed_s",
+    "setpoint_A",
+    "cutoff_V",
 ]
 
 
@@ -58,6 +60,12 @@ class Recorder:
             if f is not None:
                 f.flush()
                 f.close()
+
+    async def __aenter__(self) -> "Recorder":
+        return self.__enter__()
+
+    async def __aexit__(self, *exc: tuple[type[BaseException], BaseException, TracebackType]) -> None:
+        self.__exit__(*exc)
 
     def write(self, sample: Sample) -> None:
         if self._jsonl is None or self._writer is None:
