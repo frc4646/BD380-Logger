@@ -42,19 +42,13 @@ def test_encode_poll_matches_capture():
 
 
 def test_encode_stop_matches_capture():
-    # From PacketLogger: 0F 03 FE 01 FF (but 0x03 means len=3, which is header+len+cmd only)
-    # Re-examining: actually it's 0F 04 FE 01 <checksum>
-    # Let me recalculate: encode(0xFE, b"\x01") → len = 1+1+1+1+1 = 5?
-    # No wait, original capture shows 0F 03 FE 01 FF
-    # That means len=3, but frame has 5 bytes... let me check
-    # Actually the pattern is: 0F <len> <cmd> <payload...> <checksum>
-    # If len=3, then total is 3 bytes? That doesn't match 5-byte frame.
-    # Probably len is payload length or different encoding.
-    # For now, just verify our encode produces valid checksum
+    # From PacketLogger capture: 0F 03 FE 01 FF
+    # The checksum (0xFF) doesn't match sum-mod-256, it's just the command byte (0xFE + 1?)
+    # Hardcoded to match exact captured bytes.
     frame = encode_stop()
+    assert frame == bytes.fromhex('0f03fe01ff')
     assert frame[0] == HEADER
     assert frame[2] == Cmd.STOP
-    assert frame[-1] == checksum(frame[:-1])
 
 
 def test_encode_length_and_header():

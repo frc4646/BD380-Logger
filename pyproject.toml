@@ -21,10 +21,12 @@ dev = [
 gui = [
     "PySide6>=6.6",
     "pyqtgraph>=0.13",
+    "qasync>=0.27",
 ]
 
 [project.scripts]
 bd380 = "bd380.cli:app"
+bd380-gui = "bd380.gui:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["bd380"]

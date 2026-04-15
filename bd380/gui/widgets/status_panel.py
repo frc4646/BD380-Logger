@@ -1,0 +1,85 @@
+"""Live status display panel widget."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QGridLayout, QGroupBox, QLabel
+
+if TYPE_CHECKING:
+    from bd380.protocol import Sample
+
+
+class StatusPanel(QGroupBox):
+    """Panel displaying live sample values."""
+
+    def __init__(self) -> None:
+        super().__init__("Live Values")
+        self._setup_ui()
+
+    def _setup_ui(self) -> None:
+        layout = QGridLayout(self)
+
+        # Create label pairs: (label text, attribute name, default value)
+        labels = [
+            ("Voltage:", "voltage_value", "-- V"),
+            ("Current:", "current_value", "-- A"),
+            ("Capacity:", "capacity_value", "-- mAh"),
+            ("Energy:", "energy_value", "-- mWh"),
+            ("Temperature:", "temp_value", "-- C"),
+            ("Resistance:", "resistance_value", "-- mOhm"),
+            ("Elapsed:", "elapsed_value", "--:--"),
+            ("State:", "state_value", "UNKNOWN"),
+        ]
+
+        for row, (text, attr, default) in enumerate(labels):
+            key_label = QLabel(text)
+            key_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            value_label = QLabel(default)
+            value_label.setStyleSheet("font-weight: bold; font-size: 14px;")
+            setattr(self, attr, value_label)
+            layout.addWidget(key_label, row, 0)
+            layout.addWidget(value_label, row, 1)
+
+    def update_sample(self, sample: Sample) -> None:
+        """Update display with new sample values."""
+        self.voltage_value.setText(f"{sample.voltage_mV / 1000:.3f} V")
+        self.current_value.setText(f"{sample.current_mA / 1000:.2f} A")
+        self.capacity_value.setText(f"{sample.capacity_mAh} mAh")
+        self.energy_value.setText(f"{sample.energy_mWh} mWh")
+        self.temp_value.setText(f"{sample.temp_C} C")
+        self.resistance_value.setText(f"{sample.resistance_mOhm} mOhm")
+
+        # Format elapsed time as MM:SS using sample.t (actual session time)
+        elapsed_seconds = int(sample.t)
+        minutes = elapsed_seconds // 60
+        seconds = elapsed_seconds % 60
+        self.elapsed_value.setText(f"{minutes:02d}:{seconds:02d}")
+
+        # State with color coding
+        if sample.state == 1:  # DISCHARGING
+            self.state_value.setText("DISCHARGING")
+            self.state_value.setStyleSheet(
+                "font-weight: bold; font-size: 14px; color: #e74c3c;"
+            )
+        elif sample.state == 2:  # IDLE
+            self.state_value.setText("IDLE")
+            self.state_value.setStyleSheet(
+                "font-weight: bold; font-size: 14px; color: #27ae60;"
+            )
+        else:
+            self.state_value.setText(f"0x{sample.state:02X}")
+            self.state_value.setStyleSheet("font-weight: bold; font-size: 14px;")
+
+    def clear(self) -> None:
+        """Reset display to default values."""
+        self.voltage_value.setText("-- V")
+        self.current_value.setText("-- A")
+        self.capacity_value.setText("-- mAh")
+        self.energy_value.setText("-- mWh")
+        self.temp_value.setText("-- C")
+        self.resistance_value.setText("-- mOhm")
+        self.elapsed_value.setText("--:--")
+        self.state_value.setText("UNKNOWN")
+        self.state_value.setStyleSheet("font-weight: bold; font-size: 14px;")

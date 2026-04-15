@@ -118,9 +118,15 @@ def encode_start_discharge(current_A: float = 1.5, cutoff_V: float = 10.5) -> by
 
 
 def encode_stop() -> bytes:
-    """Build the stop command."""
-    # Observed: 0F 03 FE 01 FF (with ack 0F 04 FE 00 01 FF)
-    return encode(Cmd.STOP, b"\x01")
+    """Build the stop command.
+
+    From PacketLogger capture:
+        0F 03 FE 01 FF
+
+    The length field (0x03) and checksum (0xFF = cmd byte) don't follow
+    the standard pattern. Hardcode the exact captured bytes.
+    """
+    return bytes.fromhex('0f03fe01ff')
 
 
 @dataclass(frozen=True)
@@ -200,7 +206,7 @@ def decode_status(frame: Frame, t: float) -> Sample:
     setpoint_raw = u16be(3)   # 0.1 A units -> [3:5] = 0x000F = 15 = 1.5A
     cutoff_raw = u16be(6)     # 0.1 V units -> [6:8] = 0x0069 = 105 = 10.5V
     voltage_raw = u16be(12)   # 0.01 V units -> [12:14] = 0x04D7 = 1239 = 12.39V
-    current_raw = u16be(14)   # mA -> [14:16]
+    current_raw = u16be(14)   # 10mA units -> [14:16] e.g. 0x0096 = 150 = 1.5A
     capacity_raw = u16be(16)  # mAh -> [16:18]
     resistance_raw = u16be(20)  # mΩ -> [20:22]
     temp = p[22]              # °C -> [22]
@@ -211,7 +217,7 @@ def decode_status(frame: Frame, t: float) -> Sample:
         t=t,
         state=state,
         voltage_mV=voltage_raw * 10,  # 0.01V -> mV
-        current_mA=current_raw,
+        current_mA=current_raw * 10,  # 10mA units -> mA
         capacity_mAh=capacity_raw,
         energy_mWh=energy_raw,
         temp_C=temp,
