@@ -27,10 +27,10 @@ class StatusPanel(QGroupBox):
         labels = [
             ("Voltage:", "voltage_value", "-- V"),
             ("Current:", "current_value", "-- A"),
-            ("Capacity:", "capacity_value", "-- mAh"),
-            ("Energy:", "energy_value", "-- mWh"),
-            ("Temperature:", "temp_value", "-- C"),
-            ("Resistance:", "resistance_value", "-- mOhm"),
+            ("Capacity:", "capacity_value", "-- Ah"),
+            ("Energy:", "energy_value", "-- Wh"),
+            ("Temperature:", "temp_value", "-- °C"),
+            ("Resistance:", "resistance_value", "-- mΩ"),
             ("Elapsed:", "elapsed_value", "--:--"),
             ("State:", "state_value", "UNKNOWN"),
         ]
@@ -48,10 +48,10 @@ class StatusPanel(QGroupBox):
         """Update display with new sample values."""
         self.voltage_value.setText(f"{sample.voltage_mV / 1000:.3f} V")
         self.current_value.setText(f"{sample.current_mA / 1000:.2f} A")
-        self.capacity_value.setText(f"{sample.capacity_mAh} mAh")
-        self.energy_value.setText(f"{sample.energy_mWh} mWh")
-        self.temp_value.setText(f"{sample.temp_C} C")
-        self.resistance_value.setText(f"{sample.resistance_mOhm} mOhm")
+        self.capacity_value.setText(f"{sample.capacity_mAh / 1000:.3f} Ah")
+        self.energy_value.setText(f"{sample.energy_mWh / 1000:.3f} Wh")
+        self.temp_value.setText(f"{sample.temp_C} °C")
+        self.resistance_value.setText(f"{sample.resistance_mOhm} mΩ")
 
         # Track elapsed time only when discharging
         if sample.state == 1:  # DISCHARGING
@@ -78,6 +78,11 @@ class StatusPanel(QGroupBox):
             self.state_value.setStyleSheet(
                 "font-weight: bold; font-size: 14px; color: #27ae60;"
             )
+        elif sample.state == 3:  # COMPLETE (cutoff reached)
+            self.state_value.setText("COMPLETE")
+            self.state_value.setStyleSheet(
+                "font-weight: bold; font-size: 14px; color: #3498db;"
+            )
         else:
             self.state_value.setText(f"0x{sample.state:02X}")
             self.state_value.setStyleSheet("font-weight: bold; font-size: 14px;")
@@ -86,10 +91,10 @@ class StatusPanel(QGroupBox):
         """Reset display to default values."""
         self.voltage_value.setText("-- V")
         self.current_value.setText("-- A")
-        self.capacity_value.setText("-- mAh")
-        self.energy_value.setText("-- mWh")
-        self.temp_value.setText("-- C")
-        self.resistance_value.setText("-- mOhm")
+        self.capacity_value.setText("-- Ah")
+        self.energy_value.setText("-- Wh")
+        self.temp_value.setText("-- °C")
+        self.resistance_value.setText("-- mΩ")
         self.elapsed_value.setText("--:--")
         self.state_value.setText("UNKNOWN")
         self.state_value.setStyleSheet("font-weight: bold; font-size: 14px;")

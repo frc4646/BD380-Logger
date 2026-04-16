@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 import numpy as np
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -29,8 +31,8 @@ AXIS_FIELDS = [
     ("elapsed_s", "Time", "s", 1),
     ("voltage_mV", "Voltage", "V", 0.001),
     ("current_mA", "Current", "A", 0.001),
-    ("capacity_mAh", "Capacity", "mAh", 1),
-    ("energy_mWh", "Energy", "mWh", 1),
+    ("capacity_mAh", "Capacity", "Ah", 0.001),
+    ("energy_mWh", "Energy", "Wh", 0.001),
     ("temp_C", "Temperature", "°C", 1),
     ("resistance_mOhm", "Resistance", "mΩ", 1),
 ]
@@ -104,7 +106,7 @@ class ComparisonDialog(QDialog):
         self.x_axis_combo = QComboBox()
         for key, label, unit, _ in AXIS_FIELDS:
             self.x_axis_combo.addItem(f"{label} ({unit})", key)
-        self.x_axis_combo.setCurrentIndex(0)  # Default: Time
+        self.x_axis_combo.setCurrentIndex(3)  # Default: Time
         self.x_axis_combo.currentIndexChanged.connect(self._update_plots)
         axis_row.addWidget(self.x_axis_combo)
 
@@ -137,7 +139,7 @@ class ComparisonDialog(QDialog):
 
         # Value label (tooltip)
         self.value_label = pg.TextItem(anchor=(0, 1), fill=pg.mkBrush(0, 0, 0, 180))
-        self.value_label.setFont(pg.QtGui.QFont("monospace", 9))
+        self.value_label.setFont(pg.QtGui.QFont("Menlo", 9))
         self.plot.addItem(self.value_label, ignoreBounds=True)
         self.value_label.setVisible(False)
 
@@ -151,7 +153,7 @@ class ComparisonDialog(QDialog):
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.addWidget(left_panel)
         splitter.addWidget(right_panel)
-        splitter.setSizes([300, 700])
+        splitter.setSizes([150, 850])
 
         layout.addWidget(splitter)
 
@@ -166,34 +168,74 @@ class ComparisonDialog(QDialog):
                 batteries = db.list_batteries(conn, include_retired=True)
                 self._batteries = {b.id: b for b in batteries}
 
-        except Exception as e:
+        except Exception:
             self._sessions = []
             self._batteries = {}
 
-        # Populate list
-        self.session_list.clear()
+        # Group sessions by battery
+        grouped: dict[str, list[DischargeSession]] = {}
         for session in self._sessions:
-            # Build display text
-            battery_name = "Unknown"
-            if session.battery_id and session.battery_id in self._batteries:
-                battery_name = self._batteries[session.battery_id].label
+            battery_id = session.battery_id or "unknown"
+            if battery_id not in grouped:
+                grouped[battery_id] = []
+            grouped[battery_id].append(session)
 
-            # Format date
-            date_str = session.started_at[:10] if session.started_at else "?"
-            time_str = session.started_at[11:16] if session.started_at and len(session.started_at) > 16 else ""
+        # Sort batteries by name
+        def battery_sort_key(battery_id: str) -> str:
+            if battery_id == "unknown":
+                return "zzz"  # Put unknown at end
+            battery = self._batteries.get(battery_id)
+            return battery.label.lower() if battery else "zzz"
 
-            # Show capacity if available
-            capacity_str = ""
-            if session.delivered_mAh:
-                capacity_str = f" - {session.delivered_mAh} mAh"
+        sorted_battery_ids = sorted(grouped.keys(), key=battery_sort_key)
 
-            display = f"{battery_name} | {date_str} {time_str}{capacity_str}"
+        # Populate list with headers
+        self.session_list.clear()
+        for battery_id in sorted_battery_ids:
+            sessions = grouped[battery_id]
 
-            item = QListWidgetItem(display)
-            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            item.setCheckState(Qt.CheckState.Unchecked)
-            item.setData(Qt.ItemDataRole.UserRole, session.id)
-            self.session_list.addItem(item)
+            # Add battery header
+            battery_name = "Unknown Battery"
+            if battery_id != "unknown" and battery_id in self._batteries:
+                battery_name = self._batteries[battery_id].label
+
+            header = QListWidgetItem(f"── {battery_name} ──")
+            header.setFlags(Qt.ItemFlag.NoItemFlags)  # Not selectable or checkable
+            header.setBackground(Qt.GlobalColor.darkGray)
+            header.setForeground(Qt.GlobalColor.white)
+            self.session_list.addItem(header)
+
+            # Add sessions under this battery
+            for session in sessions:
+                # Format date (convert UTC to local time)
+                date_str = "?"
+                time_str = ""
+                if session.started_at:
+                    try:
+                        utc_dt = datetime.fromisoformat(session.started_at.replace("Z", "+00:00"))
+                        if utc_dt.tzinfo is None:
+                            utc_dt = utc_dt.replace(tzinfo=timezone.utc)
+                        local_dt = utc_dt.astimezone()
+                        date_str = local_dt.strftime("%Y-%m-%d")
+                        time_str = local_dt.strftime("%H:%M")
+                    except ValueError:
+                        date_str = session.started_at[:10]
+                        if len(session.started_at) > 16:
+                            time_str = session.started_at[11:16]
+
+                # Show capacity if available (in Ah)
+                capacity_str = ""
+                if session.delivered_mAh:
+                    capacity_Ah = session.delivered_mAh / 1000.0
+                    capacity_str = f" | {capacity_Ah:.3f} Ah"
+
+                display = f"  {date_str} {time_str}{capacity_str}"
+
+                item = QListWidgetItem(display)
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                item.setCheckState(Qt.CheckState.Unchecked)
+                item.setData(Qt.ItemDataRole.UserRole, session.id)
+                self.session_list.addItem(item)
 
     def _on_selection_changed(self, item: QListWidgetItem) -> None:
         """Handle session selection change."""
@@ -204,6 +246,9 @@ class ComparisonDialog(QDialog):
         count = 0
         for i in range(self.session_list.count()):
             item = self.session_list.item(i)
+            # Skip header items (not checkable)
+            if not (item.flags() & Qt.ItemFlag.ItemIsUserCheckable):
+                continue
             if count < 8:
                 item.setCheckState(Qt.CheckState.Checked)
                 count += 1
@@ -215,6 +260,9 @@ class ComparisonDialog(QDialog):
         """Clear all selections."""
         for i in range(self.session_list.count()):
             item = self.session_list.item(i)
+            # Skip header items (not checkable)
+            if not (item.flags() & Qt.ItemFlag.ItemIsUserCheckable):
+                continue
             item.setCheckState(Qt.CheckState.Unchecked)
         self._update_plots()
 
@@ -256,6 +304,9 @@ class ComparisonDialog(QDialog):
         selected = []
         for i in range(self.session_list.count()):
             item = self.session_list.item(i)
+            # Skip header items (not checkable)
+            if not (item.flags() & Qt.ItemFlag.ItemIsUserCheckable):
+                continue
             if item.checkState() == Qt.CheckState.Checked:
                 session_id = item.data(Qt.ItemDataRole.UserRole)
                 selected.append(session_id)
@@ -293,6 +344,10 @@ class ComparisonDialog(QDialog):
             for x_vals, y_vals, name, color in self._curve_data:
                 if not x_vals:
                     continue
+                # Skip if x is outside this curve's data range
+                x_min, x_max = min(x_vals), max(x_vals)
+                if x < x_min or x > x_max:
+                    continue
                 # Find nearest x value
                 x_arr = np.array(x_vals)
                 idx = np.abs(x_arr - x).argmin()
@@ -300,6 +355,19 @@ class ComparisonDialog(QDialog):
                 lines.append(f"<span style='color:{color}'>{name}: {y_at_x:.2f} {y_unit}</span>")
 
             self.value_label.setHtml("<br>".join(lines))
+
+            # Adjust anchor based on position to prevent running offscreen
+            view_range = self.plot.viewRange()
+            x_range = view_range[0]
+            y_range = view_range[1]
+            x_mid = (x_range[0] + x_range[1]) / 2
+            y_mid = (y_range[0] + y_range[1]) / 2
+
+            # Anchor: (0,0)=top-left, (1,1)=bottom-right
+            anchor_x = 1 if x > x_mid else 0  # Right side: anchor right
+            anchor_y = 0 if y > y_mid else 1  # Top half: anchor top
+            self.value_label.setAnchor((anchor_x, anchor_y))
+
             self.value_label.setPos(x, y)
             self.value_label.setVisible(True)
         else:
@@ -366,7 +434,17 @@ class ComparisonDialog(QDialog):
                     battery_name = "Unknown"
                     if session.battery_id and session.battery_id in self._batteries:
                         battery_name = self._batteries[session.battery_id].label
-                    date_str = session.started_at[:10] if session.started_at else ""
+                    # Convert UTC to local time for legend
+                    date_str = ""
+                    if session.started_at:
+                        try:
+                            utc_dt = datetime.fromisoformat(session.started_at.replace("Z", "+00:00"))
+                            if utc_dt.tzinfo is None:
+                                utc_dt = utc_dt.replace(tzinfo=timezone.utc)
+                            local_dt = utc_dt.astimezone()
+                            date_str = local_dt.strftime("%Y-%m-%d")
+                        except ValueError:
+                            date_str = session.started_at[:10]
                     legend_name = f"{battery_name} ({date_str})"
 
                     color = CURVE_COLORS[i % len(CURVE_COLORS)]

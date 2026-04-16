@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Qt
@@ -26,7 +27,8 @@ from .widgets.battery_panel import BatteryPanel
 from .widgets.comparison_dialog import ComparisonDialog
 from .widgets.control_panel import ControlPanel
 from .widgets.device_panel import DevicePanel
-from .widgets.plot_widget import PlotWidget
+from .widgets.history_panel import HistoryPanel
+from .widgets.plot_widget import PlotWidget, OVERLAY_COLORS
 from .widgets.status_panel import StatusPanel
 from .workers.ble_worker import BLEWorker
 
@@ -77,14 +79,21 @@ class MainWindow(QMainWindow):
         top_row.addWidget(self.compare_btn)
         top_row.addStretch()
 
-        # Bottom section: live values (left) | plot (right)
+        # Bottom section: left panel (status + history) | plot (right)
         self.status_panel = StatusPanel()
+        self.history_panel = HistoryPanel()
         self.plot_widget = PlotWidget()
 
+        # Left panel: stack status above history
+        left_splitter = QSplitter(Qt.Orientation.Vertical)
+        left_splitter.addWidget(self.status_panel)
+        left_splitter.addWidget(self.history_panel)
+        left_splitter.setSizes([200, 400])
+
         bottom_splitter = QSplitter(Qt.Orientation.Horizontal)
-        bottom_splitter.addWidget(self.status_panel)
+        bottom_splitter.addWidget(left_splitter)
         bottom_splitter.addWidget(self.plot_widget)
-        bottom_splitter.setSizes([100,800])
+        bottom_splitter.setSizes([200, 700])
 
         # Use vertical splitter for top row vs bottom section
         top_widget = QWidget()
@@ -109,6 +118,7 @@ class MainWindow(QMainWindow):
         self.ble_worker.connecting.connect(self._on_connecting)
         self.ble_worker.connected.connect(self._on_connected)
         self.ble_worker.disconnected.connect(self._on_disconnected)
+        self.ble_worker.connection_lost.connect(self._on_connection_lost)
         self.ble_worker.sample_received.connect(self._on_sample)
         self.ble_worker.error.connect(self._on_error)
 
@@ -123,6 +133,10 @@ class MainWindow(QMainWindow):
 
         # Battery panel signals
         self.battery_panel.battery_changed.connect(self._on_battery_changed)
+        self.battery_panel.battery_changed.connect(self.history_panel.set_battery)
+
+        # History panel signals
+        self.history_panel.overlay_changed.connect(self._on_overlay_changed)
 
         # State signals
         self.state.connection_state_changed.connect(self._on_connection_state_changed)
@@ -174,6 +188,11 @@ class MainWindow(QMainWindow):
             self._last_sample = None
             self._pending_data = []
             self._update_status_bar()
+            # Clear data when starting a new discharge
+            self.sample_buffer.clear()
+            self.status_panel.clear()
+            self.history_panel.clear_selections()
+            self.plot_widget.clear_overlays()
         except Exception as e:
             self._on_error(f"Failed to start session: {e}")
 
@@ -232,6 +251,8 @@ class MainWindow(QMainWindow):
             self._sample_count = 0
             self._pending_data = []
             self._update_status_bar()
+            # Refresh history panel to show new session
+            self.history_panel.refresh()
 
     # --- Async slot wrappers ---
 
@@ -270,6 +291,16 @@ class MainWindow(QMainWindow):
     def _do_stop_discharge(self) -> None:
         asyncio.create_task(self.ble_worker.stop_discharge())
 
+    def _do_reconnect(self) -> None:
+        """Attempt to reconnect to last device."""
+        asyncio.create_task(self._reconnect_and_resume())
+
+    async def _reconnect_and_resume(self) -> None:
+        """Reconnect and resume polling."""
+        if await self.ble_worker.reconnect():
+            # Resume polling
+            await self.ble_worker.start_polling(interval=1.0)
+
     # --- Signal handlers ---
 
     def _on_scan_started(self) -> None:
@@ -299,6 +330,31 @@ class MainWindow(QMainWindow):
         self.status_panel.clear()
         self._was_discharging = False
         self._update_status_bar()
+
+    def _on_connection_lost(self) -> None:
+        """Handle unexpected connection loss - show reconnect option."""
+        from PySide6.QtWidgets import QMessageBox
+
+        # Don't end the session - we want to resume it
+        # Just update state to show we're disconnected
+        self.state.connection_state = ConnectionState.DISCONNECTED
+        self.status_panel.clear()
+        self._update_status_bar()
+
+        # Ask user if they want to reconnect
+        last_addr = self.ble_worker.last_address
+        if last_addr:
+            reply = QMessageBox.question(
+                self,
+                "Connection Lost",
+                f"Lost connection to {last_addr}.\n\n"
+                "Would you like to reconnect?\n"
+                "(Session data will continue from where it left off)",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.Yes,
+            )
+            if reply == QMessageBox.Yes:
+                self._do_reconnect()
 
     def _on_sample(self, sample: Sample) -> None:
         # Update state (which updates device state)
@@ -357,6 +413,75 @@ class MainWindow(QMainWindow):
     def _on_battery_changed(self, battery) -> None:
         """Handle battery selection change."""
         self.control_panel.set_battery_selected(battery is not None)
+
+    def _on_overlay_changed(self, session_ids: list[str]) -> None:
+        """Load and display overlay data for selected sessions."""
+        if not session_ids:
+            self.plot_widget.clear_overlays()
+            return
+
+        overlays = self._load_overlay_data(session_ids)
+        self.plot_widget.set_overlays(overlays)
+
+    def _load_overlay_data(self, session_ids: list[str]) -> list:
+        """Load discharge data from database for overlaying."""
+        import numpy as np
+        from .models.overlay_data import OverlaySession
+
+        overlays = []
+        try:
+            with db.connect() as conn:
+                for i, session_id in enumerate(session_ids[:4]):
+                    session = db.get_discharge_session(conn, session_id)
+                    data = db.get_discharge_data(conn, session_id)
+
+                    if not session or not data:
+                        continue
+
+                    # Build label
+                    battery = None
+                    if session.battery_id:
+                        battery = db.get_battery_by_id(conn, session.battery_id)
+                    battery_name = battery.label if battery else "Unknown"
+                    # Convert UTC to local time
+                    date_str = ""
+                    if session.started_at:
+                        try:
+                            utc_dt = datetime.fromisoformat(session.started_at.replace("Z", "+00:00"))
+                            if utc_dt.tzinfo is None:
+                                utc_dt = utc_dt.replace(tzinfo=timezone.utc)
+                            local_dt = utc_dt.astimezone()
+                            date_str = local_dt.strftime("%Y-%m-%d")
+                        except ValueError:
+                            date_str = session.started_at[:10]
+                    label = f"{battery_name} ({date_str})"
+
+                    # Extract and scale arrays (convert to V, A, Ah, Wh, W)
+                    times = np.array([d["elapsed_s"] for d in data], dtype=np.float64)
+                    voltages = np.array([d["voltage_mV"] * 0.001 for d in data], dtype=np.float64)
+                    currents = np.array([d["current_mA"] * 0.001 for d in data], dtype=np.float64)
+                    capacities = np.array([d["capacity_mAh"] * 0.001 for d in data], dtype=np.float64)  # mAh -> Ah
+                    energies = np.array([d["energy_mWh"] * 0.001 for d in data], dtype=np.float64)  # mWh -> Wh
+                    powers = voltages * currents
+
+                    color = OVERLAY_COLORS[i % len(OVERLAY_COLORS)]
+
+                    overlay = OverlaySession(
+                        session_id=session_id,
+                        label=label,
+                        color=color,
+                        times=times,
+                        voltages=voltages,
+                        currents=currents,
+                        capacities=capacities,
+                        energies=energies,
+                        powers=powers,
+                    )
+                    overlays.append(overlay)
+        except Exception as e:
+            self._on_error(f"Failed to load overlay: {e}")
+
+        return overlays
 
     def _show_comparison(self) -> None:
         """Show the session comparison dialog."""

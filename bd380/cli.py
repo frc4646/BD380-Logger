@@ -87,47 +87,77 @@ def log_cmd(
             typer.echo(f"Recording for battery: {bat.label} ({bat.id[:8]}...)")
 
     async def _run() -> None:
-        typer.echo(f"Connecting to {address}...")
-        async with BD380(address) as dev:
-            typer.echo("Initializing device...")
-            await dev.init()
+        count = 0
+        consecutive_errors = 0
+        max_errors = 5
+        reconnect_delay = 2.0
+        started_discharge = False
 
-            # Start discharge if requested
-            if current is not None:
-                timeout_str = f"{timeout//3600}h{(timeout%3600)//60}m" if timeout >= 3600 else f"{timeout}s"
-                typer.echo(f"Starting discharge: {current}A, cutoff {cutoff}V, timeout {timeout_str}...")
-                if await dev.start_discharge(current_A=current, cutoff_V=cutoff, timeout_s=timeout):
-                    typer.echo("Discharge started.")
-                else:
-                    typer.echo("Warning: No ack from device, discharge may not have started.")
+        async with Recorder(
+            out,
+            battery_id=battery_id,
+            device_address=address,
+            cutoff_V=cutoff,
+            current_A=current,
+            db_path=False if no_db else None,
+        ) as rec:
+            typer.echo(f"Recording to {rec.jsonl_path} (+ {rec.csv_path.name}). Ctrl-C to stop.\n")
 
-            async with Recorder(
-                out,
-                battery_id=battery_id,
-                device_address=address,
-                cutoff_V=cutoff,
-                current_A=current,
-                db_path=False if no_db else None,
-            ) as rec:
-                typer.echo(f"Recording to {rec.jsonl_path} (+ {rec.csv_path.name}). Ctrl-C to stop.\n")
-                count = 0
+            while True:  # Reconnection loop
                 try:
-                    async for sample in dev.poll_stream(interval=interval):
-                        rec.write(sample)
-                        count += 1
-                        # Print live status
-                        state_str = "DISCH" if sample.state == 1 else "IDLE "
-                        typer.echo(
-                            f"\r[{sample.t:6.1f}s] {state_str} "
-                            f"V={sample.voltage_mV/1000:.3f}V "
-                            f"I={sample.current_mA:4d}mA "
-                            f"cap={sample.capacity_mAh:5d}mAh "
-                            f"T={sample.temp_C}°C",
-                            nl=False,
-                        )
+                    typer.echo(f"Connecting to {address}...")
+                    async with BD380(address) as dev:
+                        typer.echo("Initializing device...")
+                        await dev.init()
+                        consecutive_errors = 0
+
+                        # Start discharge only on first connection if requested
+                        if current is not None and not started_discharge:
+                            timeout_str = f"{timeout//3600}h{(timeout%3600)//60}m" if timeout >= 3600 else f"{timeout}s"
+                            typer.echo(f"Starting discharge: {current}A, cutoff {cutoff}V, timeout {timeout_str}...")
+                            if await dev.start_discharge(current_A=current, cutoff_V=cutoff, timeout_s=timeout):
+                                typer.echo("Discharge started.")
+                                started_discharge = True
+                            else:
+                                typer.echo("Warning: No ack from device, discharge may not have started.")
+
+                        # Poll loop
+                        try:
+                            async for sample in dev.poll_stream(interval=interval):
+                                rec.write(sample)
+                                count += 1
+                                consecutive_errors = 0
+                                # Print live status
+                                state_str = "DISCH" if sample.state == 1 else "IDLE "
+                                typer.echo(
+                                    f"\r[{sample.t:6.1f}s] {state_str} "
+                                    f"V={sample.voltage_mV/1000:.3f}V "
+                                    f"I={sample.current_mA:4d}mA "
+                                    f"cap={sample.capacity_mAh:5d}mAh "
+                                    f"T={sample.temp_C}°C",
+                                    nl=False,
+                                )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as e:
+                            consecutive_errors += 1
+                            typer.echo(f"\nPoll error: {e}")
+
                 except asyncio.CancelledError:
-                    pass
-                typer.echo(f"\n\nWrote {count} samples.")
+                    break
+                except Exception as e:
+                    consecutive_errors += 1
+                    typer.echo(f"\nConnection error: {e}")
+
+                # Check if we should try to reconnect
+                if consecutive_errors >= max_errors:
+                    typer.echo(f"\nToo many errors ({max_errors}), giving up.")
+                    break
+
+                typer.echo(f"\nReconnecting in {reconnect_delay}s... (attempt {consecutive_errors}/{max_errors})")
+                await asyncio.sleep(reconnect_delay)
+
+            typer.echo(f"\n\nWrote {count} samples.")
 
     with no_sleep() as sleep_prevented:
         if sleep_prevented:

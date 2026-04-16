@@ -53,8 +53,8 @@ class SampleBuffer:
         current_A = sample.current_mA / 1000.0
         self._voltages.append(voltage_V)
         self._currents.append(current_A)
-        self._capacities.append(float(sample.capacity_mAh))
-        self._energies.append(float(sample.energy_mWh))
+        self._capacities.append(sample.capacity_mAh / 1000.0)  # Convert mAh to Ah
+        self._energies.append(sample.energy_mWh / 1000.0)  # Convert mWh to Wh
         self._powers.append(voltage_V * current_A)  # W
 
     def clear(self) -> None:

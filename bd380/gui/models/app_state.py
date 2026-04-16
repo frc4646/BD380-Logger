@@ -28,6 +28,7 @@ class DeviceState(Enum):
     UNKNOWN = auto()
     IDLE = auto()
     DISCHARGING = auto()
+    COMPLETE = auto()  # Discharge finished (cutoff reached)
 
 
 @dataclass
@@ -110,4 +111,6 @@ class AppState(QObject):
             self.device_state = DeviceState.DISCHARGING
         elif sample.state == 2:  # IDLE
             self.device_state = DeviceState.IDLE
+        elif sample.state == 3:  # COMPLETE (cutoff reached)
+            self.device_state = DeviceState.COMPLETE
         self.sample_received.emit(sample)
