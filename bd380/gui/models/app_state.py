@@ -36,6 +36,7 @@ class DischargeSettings:
 
     current_A: float = 1.5
     cutoff_V: float = 10.5
+    timeout_s: int = 14400  # 4 hours default
 
 
 class AppState(QObject):

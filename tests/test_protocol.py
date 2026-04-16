@@ -110,34 +110,41 @@ def test_parse_bad_checksum_nonstrict_allowed():
 
 def test_decode_status_real_frame():
     # Real discharging frame from PacketLogger capture (36 bytes)
+    # Verified field mapping based on BD380 display ground truth
     raw = bytes.fromhex('0f2271000100000f0000690000384004d0009500b80000383b1315000000000002002b4b')
     frame = Frame.parse(raw, strict=False)
     sample = decode_status(frame, t=1.5)
 
     assert sample.state == State.DISCHARGING
-    assert sample.setpoint_A == 1.5
-    assert sample.cutoff_V == 10.5
-    assert sample.voltage_mV == 12320  # 0x04D0 = 1232 * 10 = 12320 mV
-    assert sample.current_mA == 149
-    assert sample.capacity_mAh == 184
-    assert sample.elapsed_s == 2
-    assert sample.energy_mWh == 43
-    assert sample.temp_C == 19
+    assert sample.setpoint_A == 1.5    # p[4] = 0x0F = 15 → 1.5A
+    assert sample.cutoff_V == 10.5     # p[6:8] = 0x0069 = 105 → 10.5V
+    assert sample.voltage_mV == 12320  # p[12:14] = 0x04D0 = 1232 * 10 = 12320 mV
+    assert sample.current_mA == 1490   # p[14:16] = 0x0095 = 149 * 10 = 1490 mA
+    assert sample.capacity_mAh == 2    # p[28:30] = 0x0002 = 2 mAh
+    assert sample.elapsed_s == 5       # p[20:22] = 14395 → 14400 - 14395 = 5s
+    assert sample.energy_mWh == 0      # p[24:26] = 0x0000 = 0 mWh
+    assert sample.resistance_mOhm == 43  # p[30:32] = 0x002B = 43 mΩ
+    assert sample.temp_C == 21         # p[23] = 0x15 = 21°C (internal temp)
 
 
 def test_decode_status_idle_frame():
     # Real idle frame from live BD380
+    # Note: timer=0 means 14400s elapsed (full 4 hours), but this is an idle frame
+    # so elapsed time interpretation may differ
     raw = bytes.fromhex('0f2271000200000f0000690000384004d70000000000000000141500010000000e002ba1')
     frame = Frame.parse(raw, strict=False)
     sample = decode_status(frame, t=0.0)
 
     assert sample.state == State.IDLE
-    assert sample.setpoint_A == 1.5
-    assert sample.cutoff_V == 10.5
-    assert sample.voltage_mV == 12390  # 0x04D7 = 1239 * 10 = 12390 mV
-    assert sample.current_mA == 0
-    assert sample.capacity_mAh == 0
-    assert sample.temp_C == 20
+    assert sample.setpoint_A == 1.5     # p[4] = 0x0F = 15 → 1.5A
+    assert sample.cutoff_V == 10.5      # p[6:8] = 0x0069 = 105 → 10.5V
+    assert sample.voltage_mV == 12390   # p[12:14] = 0x04D7 = 1239 * 10 = 12390 mV
+    assert sample.current_mA == 0       # p[14:16] = 0x0000 = 0 mA
+    assert sample.capacity_mAh == 14    # p[28:30] = 0x000E = 14 mAh
+    assert sample.energy_mWh == 100     # p[24:26] = 0x0001 = 1 * 100 = 100 mWh
+    assert sample.resistance_mOhm == 43 # p[30:32] = 0x002B = 43 mΩ
+    assert sample.temp_C == 21          # p[23] = 0x15 = 21°C (internal temp)
+    assert sample.elapsed_s == 14400    # p[20:22] = 0 → 14400 - 0 = 14400s (timer expired)
 
 
 def test_encode_start_discharge_matches_capture():
@@ -171,3 +178,27 @@ def test_encode_start_discharge_different_cutoff():
     assert frame[12] == 0x0F  # 1.5A
     # Verify checksum
     assert frame[-1] == (sum(frame[:-1]) - 0x1D) & 0xFF
+
+
+def test_encode_start_discharge_custom_timeout():
+    # Test with custom timeout (1 hour = 3600 seconds = 0x0E10)
+    frame = encode_start_discharge(2.0, 11.0, timeout_s=3600)
+    assert frame[0] == HEADER
+    assert frame[2] == Cmd.START_DISCHARGE
+    # Timeout at bytes 9-10, big-endian
+    assert frame[9] == 0x0E  # 3600 >> 8 = 14
+    assert frame[10] == 0x10  # 3600 & 0xFF = 16
+    # Cutoff at bytes 5-6
+    assert frame[5] == 0x00
+    assert frame[6] == 0x6E  # 11.0V = 110 in 0.1V units
+    # Current at byte 12
+    assert frame[12] == 0x14  # 2.0A = 20 in 0.1A units
+    # Verify checksum
+    assert frame[-1] == (sum(frame[:-1]) - 0x1D) & 0xFF
+
+
+def test_encode_start_discharge_default_timeout():
+    # Verify default timeout is 4 hours (14400s = 0x3840)
+    frame = encode_start_discharge(1.5, 10.5)
+    assert frame[9] == 0x38
+    assert frame[10] == 0x40  # 14400 = 0x3840

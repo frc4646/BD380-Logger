@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 if TYPE_CHECKING:
     from bd380.transport import Discovered
 
+from ..config import get_last_device
 from ..models.app_state import ConnectionState
 
 
@@ -31,6 +32,7 @@ class DevicePanel(QGroupBox):
         super().__init__("Device Connection")
         self._devices: list[Discovered] = []
         self._setup_ui()
+        self._load_last_device()
 
     def _setup_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -88,12 +90,33 @@ class DevicePanel(QGroupBox):
             # Use preferred device if found, otherwise first device
             self.device_combo.setCurrentIndex(preferred_index if preferred_index >= 0 else 0)
 
+    def _load_last_device(self) -> None:
+        """Load last used device into the dropdown."""
+        last = get_last_device()
+        if last:
+            address, name = last
+            self.device_combo.addItem(f"{name} (saved)", address)
+            self.device_combo.setCurrentIndex(0)
+
     @property
     def selected_device_address(self) -> str | None:
         """Get the BLE address of the currently selected device."""
         idx = self.device_combo.currentIndex()
         if idx >= 0:
             return self.device_combo.itemData(idx)
+        return None
+
+    @property
+    def selected_device_name(self) -> str | None:
+        """Get the name of the currently selected device."""
+        idx = self.device_combo.currentIndex()
+        if idx >= 0:
+            # Extract name from combo text (remove rssi part)
+            text = self.device_combo.itemText(idx)
+            # Format is "Name (rssi)" - extract just the name
+            if " (" in text:
+                return text.rsplit(" (", 1)[0]
+            return text
         return None
 
     def set_scanning(self, scanning: bool) -> None:

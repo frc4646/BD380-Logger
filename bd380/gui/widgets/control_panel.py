@@ -9,9 +9,11 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QSpinBox,
     QVBoxLayout,
 )
 
+from ..config import get_discharge_settings, save_discharge_settings
 from ..models.app_state import ConnectionState, DeviceState, DischargeSettings
 
 
@@ -23,7 +25,11 @@ class ControlPanel(QGroupBox):
 
     def __init__(self) -> None:
         super().__init__("Discharge Control")
+        self._connected = False
+        self._battery_selected = False
+        self._device_state: DeviceState = DeviceState.UNKNOWN
         self._setup_ui()
+        self._load_settings()
 
     def _setup_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -52,6 +58,22 @@ class ControlPanel(QGroupBox):
         cutoff_row.addWidget(self.cutoff_spin)
         cutoff_row.addStretch()
 
+        # Timeout setting (hours and minutes, stored as seconds)
+        timeout_row = QHBoxLayout()
+        timeout_row.addWidget(QLabel("Timeout:"))
+        self.timeout_hours_spin = QSpinBox()
+        self.timeout_hours_spin.setRange(0, 12)
+        self.timeout_hours_spin.setValue(4)  # 4 hours default
+        self.timeout_hours_spin.setSuffix(" h")
+        timeout_row.addWidget(self.timeout_hours_spin)
+        self.timeout_mins_spin = QSpinBox()
+        self.timeout_mins_spin.setRange(0, 59)
+        self.timeout_mins_spin.setValue(0)
+        self.timeout_mins_spin.setSingleStep(5)
+        self.timeout_mins_spin.setSuffix(" m")
+        timeout_row.addWidget(self.timeout_mins_spin)
+        timeout_row.addStretch()
+
         # Start/Stop buttons
         button_row = QHBoxLayout()
         self.start_btn = QPushButton("Start")
@@ -65,32 +87,80 @@ class ControlPanel(QGroupBox):
 
         layout.addLayout(current_row)
         layout.addLayout(cutoff_row)
+        layout.addLayout(timeout_row)
         layout.addLayout(button_row)
+
+        # Save settings when changed
+        self.current_spin.valueChanged.connect(self._save_settings)
+        self.cutoff_spin.valueChanged.connect(self._save_settings)
+        self.timeout_hours_spin.valueChanged.connect(self._save_settings)
+        self.timeout_mins_spin.valueChanged.connect(self._save_settings)
+
+    def _load_settings(self) -> None:
+        """Load saved discharge settings."""
+        current, cutoff, timeout_s = get_discharge_settings()
+        self.current_spin.setValue(current)
+        self.cutoff_spin.setValue(cutoff)
+        self.timeout_hours_spin.setValue(timeout_s // 3600)
+        self.timeout_mins_spin.setValue((timeout_s % 3600) // 60)
+
+    def _save_settings(self) -> None:
+        """Save current settings to config."""
+        timeout_s = self.timeout_hours_spin.value() * 3600 + self.timeout_mins_spin.value() * 60
+        save_discharge_settings(self.current_spin.value(), self.cutoff_spin.value(), timeout_s)
 
     def get_settings(self) -> DischargeSettings:
         """Get current discharge settings from the UI."""
+        timeout_s = self.timeout_hours_spin.value() * 3600 + self.timeout_mins_spin.value() * 60
         return DischargeSettings(
             current_A=self.current_spin.value(),
             cutoff_V=self.cutoff_spin.value(),
+            timeout_s=timeout_s,
         )
 
     def set_connection_state(self, state: ConnectionState) -> None:
         """Update button states based on connection."""
-        connected = state == ConnectionState.CONNECTED
-        self.start_btn.setEnabled(connected)
-        self.stop_btn.setEnabled(connected)
-        self.current_spin.setEnabled(connected)
-        self.cutoff_spin.setEnabled(connected)
+        self._connected = state == ConnectionState.CONNECTED
+        self._update_button_states()
 
     def set_device_state(self, state: DeviceState) -> None:
         """Update button states based on device state."""
-        if state == DeviceState.DISCHARGING:
+        self._device_state = state
+        self._update_button_states()
+
+    def set_battery_selected(self, selected: bool) -> None:
+        """Update whether a battery is selected."""
+        self._battery_selected = selected
+        self._update_button_states()
+
+    def _update_button_states(self) -> None:
+        """Update all button states based on current conditions."""
+        if not self._connected:
+            self.start_btn.setEnabled(False)
+            self.stop_btn.setEnabled(False)
+            self.current_spin.setEnabled(False)
+            self.cutoff_spin.setEnabled(False)
+            self.timeout_hours_spin.setEnabled(False)
+            self.timeout_mins_spin.setEnabled(False)
+            self.start_btn.setToolTip("Connect to device first")
+        elif self._device_state == DeviceState.DISCHARGING:
             self.start_btn.setEnabled(False)
             self.stop_btn.setEnabled(True)
             self.current_spin.setEnabled(False)
             self.cutoff_spin.setEnabled(False)
-        elif state == DeviceState.IDLE:
-            self.start_btn.setEnabled(True)
+            self.timeout_hours_spin.setEnabled(False)
+            self.timeout_mins_spin.setEnabled(False)
+            self.start_btn.setToolTip("")
+        else:
+            # Connected and idle - check battery selection
+            can_start = self._battery_selected
+            self.start_btn.setEnabled(can_start)
             self.stop_btn.setEnabled(False)
             self.current_spin.setEnabled(True)
             self.cutoff_spin.setEnabled(True)
+            self.timeout_hours_spin.setEnabled(True)
+            self.timeout_mins_spin.setEnabled(True)
+            if not can_start:
+                self.start_btn.setToolTip("Select a battery first")
+            else:
+                self.start_btn.setToolTip("")

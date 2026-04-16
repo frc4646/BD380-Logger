@@ -144,17 +144,23 @@ class BD380:
             except asyncio.TimeoutError:
                 return None
 
-    async def start_discharge(self, current_A: float = 1.5, cutoff_V: float = 10.5) -> bool:
+    async def start_discharge(
+        self,
+        current_A: float = 1.5,
+        cutoff_V: float = 10.5,
+        timeout_s: int = 14400,
+    ) -> bool:
         """Start a discharge with the given settings.
 
         Args:
             current_A: Discharge current in amps (default 1.5A).
             cutoff_V: Cutoff voltage in volts (default 10.5V).
+            timeout_s: Discharge timeout in seconds (default 14400 = 4 hours).
 
         Returns:
             True if the device acknowledged the command.
         """
-        cmd = encode_start_discharge(current_A, cutoff_V)
+        cmd = encode_start_discharge(current_A, cutoff_V, timeout_s)
         response = await self._send_and_wait_for_cmd(cmd, expected_cmd=0x70, timeout=2.0)
         return response is not None
 

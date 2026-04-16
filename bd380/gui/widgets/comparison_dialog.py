@@ -1,0 +1,385 @@
+"""Discharge session comparison dialog."""
+
+from __future__ import annotations
+
+import numpy as np
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QComboBox,
+    QDialog,
+    QHBoxLayout,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QMessageBox,
+    QPushButton,
+    QSplitter,
+    QVBoxLayout,
+    QWidget,
+)
+import pyqtgraph as pg
+
+from bd380 import db
+from bd380.models import Battery, DischargeSession
+
+
+# Axis field configuration: key -> (label, unit, scale factor)
+# Scale converts raw DB value to display value
+AXIS_FIELDS = [
+    ("elapsed_s", "Time", "s", 1),
+    ("voltage_mV", "Voltage", "V", 0.001),
+    ("current_mA", "Current", "A", 0.001),
+    ("capacity_mAh", "Capacity", "mAh", 1),
+    ("energy_mWh", "Energy", "mWh", 1),
+    ("temp_C", "Temperature", "°C", 1),
+    ("resistance_mOhm", "Resistance", "mΩ", 1),
+]
+
+# Colors for different curves (up to 8)
+CURVE_COLORS = [
+    "#e74c3c",  # Red
+    "#3498db",  # Blue
+    "#2ecc71",  # Green
+    "#f39c12",  # Orange
+    "#9b59b6",  # Purple
+    "#1abc9c",  # Teal
+    "#e91e63",  # Pink
+    "#795548",  # Brown
+]
+
+
+class ComparisonDialog(QDialog):
+    """Dialog for comparing discharge sessions on a plot."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Compare Discharge Sessions")
+        self.setMinimumSize(1000, 700)
+        self.showMaximized()
+        self._sessions: list[DischargeSession] = []
+        self._batteries: dict[str, Battery] = {}
+        self._curves: list[pg.PlotDataItem] = []
+        self._curve_data: list[tuple[list, list, str]] = []  # (x_values, y_values, name)
+        self._setup_ui()
+        self._load_sessions()
+
+    def _setup_ui(self) -> None:
+        layout = QHBoxLayout(self)
+
+        # Left side: session selection
+        left_panel = QWidget()
+        left_layout = QVBoxLayout(left_panel)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+
+        left_layout.addWidget(QLabel("Select sessions to compare:"))
+
+        self.session_list = QListWidget()
+        self.session_list.setSelectionMode(QListWidget.SelectionMode.NoSelection)
+        self.session_list.itemChanged.connect(self._on_selection_changed)
+        left_layout.addWidget(self.session_list)
+
+        # Buttons row 1: selection
+        btn_layout = QHBoxLayout()
+        self.select_all_btn = QPushButton("Select All")
+        self.select_all_btn.clicked.connect(self._select_all)
+        self.clear_btn = QPushButton("Clear All")
+        self.clear_btn.clicked.connect(self._clear_all)
+        btn_layout.addWidget(self.select_all_btn)
+        btn_layout.addWidget(self.clear_btn)
+        left_layout.addLayout(btn_layout)
+
+        # Buttons row 2: delete
+        self.delete_btn = QPushButton("Delete Selected")
+        self.delete_btn.clicked.connect(self._delete_selected)
+        left_layout.addWidget(self.delete_btn)
+
+        # Right side: axis selectors + plot
+        right_panel = QWidget()
+        right_layout = QVBoxLayout(right_panel)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+
+        # Axis selector row
+        axis_row = QHBoxLayout()
+        axis_row.addWidget(QLabel("X Axis:"))
+        self.x_axis_combo = QComboBox()
+        for key, label, unit, _ in AXIS_FIELDS:
+            self.x_axis_combo.addItem(f"{label} ({unit})", key)
+        self.x_axis_combo.setCurrentIndex(0)  # Default: Time
+        self.x_axis_combo.currentIndexChanged.connect(self._update_plots)
+        axis_row.addWidget(self.x_axis_combo)
+
+        axis_row.addSpacing(20)
+
+        axis_row.addWidget(QLabel("Y Axis:"))
+        self.y_axis_combo = QComboBox()
+        for key, label, unit, _ in AXIS_FIELDS:
+            self.y_axis_combo.addItem(f"{label} ({unit})", key)
+        self.y_axis_combo.setCurrentIndex(1)  # Default: Voltage
+        self.y_axis_combo.currentIndexChanged.connect(self._update_plots)
+        axis_row.addWidget(self.y_axis_combo)
+
+        axis_row.addStretch()
+        right_layout.addLayout(axis_row)
+
+        # Plot widget - single configurable plot
+        self.graphics_widget = pg.GraphicsLayoutWidget()
+        self.plot = self.graphics_widget.addPlot()
+        self.plot.showGrid(x=True, y=True, alpha=0.3)
+        self.plot.addLegend()
+
+        # Crosshair for hover values
+        self.vline = pg.InfiniteLine(angle=90, movable=False, pen=pg.mkPen("#888", width=1, style=Qt.PenStyle.DashLine))
+        self.hline = pg.InfiniteLine(angle=0, movable=False, pen=pg.mkPen("#888", width=1, style=Qt.PenStyle.DashLine))
+        self.plot.addItem(self.vline, ignoreBounds=True)
+        self.plot.addItem(self.hline, ignoreBounds=True)
+        self.vline.setVisible(False)
+        self.hline.setVisible(False)
+
+        # Value label (tooltip)
+        self.value_label = pg.TextItem(anchor=(0, 1), fill=pg.mkBrush(0, 0, 0, 180))
+        self.value_label.setFont(pg.QtGui.QFont("monospace", 9))
+        self.plot.addItem(self.value_label, ignoreBounds=True)
+        self.value_label.setVisible(False)
+
+        # Connect mouse events
+        self.plot.scene().sigMouseMoved.connect(self._on_mouse_moved)
+        self.graphics_widget.leaveEvent = self._on_mouse_leave
+
+        right_layout.addWidget(self.graphics_widget)
+
+        # Use splitter for resizable panels
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.addWidget(left_panel)
+        splitter.addWidget(right_panel)
+        splitter.setSizes([300, 700])
+
+        layout.addWidget(splitter)
+
+    def _load_sessions(self) -> None:
+        """Load sessions from database."""
+        try:
+            with db.connect() as conn:
+                # Get all sessions with data
+                self._sessions = db.list_all_sessions(conn, limit=100)
+
+                # Get batteries for display names
+                batteries = db.list_batteries(conn, include_retired=True)
+                self._batteries = {b.id: b for b in batteries}
+
+        except Exception as e:
+            self._sessions = []
+            self._batteries = {}
+
+        # Populate list
+        self.session_list.clear()
+        for session in self._sessions:
+            # Build display text
+            battery_name = "Unknown"
+            if session.battery_id and session.battery_id in self._batteries:
+                battery_name = self._batteries[session.battery_id].label
+
+            # Format date
+            date_str = session.started_at[:10] if session.started_at else "?"
+            time_str = session.started_at[11:16] if session.started_at and len(session.started_at) > 16 else ""
+
+            # Show capacity if available
+            capacity_str = ""
+            if session.delivered_mAh:
+                capacity_str = f" - {session.delivered_mAh} mAh"
+
+            display = f"{battery_name} | {date_str} {time_str}{capacity_str}"
+
+            item = QListWidgetItem(display)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Unchecked)
+            item.setData(Qt.ItemDataRole.UserRole, session.id)
+            self.session_list.addItem(item)
+
+    def _on_selection_changed(self, item: QListWidgetItem) -> None:
+        """Handle session selection change."""
+        self._update_plots()
+
+    def _select_all(self) -> None:
+        """Select all sessions (up to 8)."""
+        count = 0
+        for i in range(self.session_list.count()):
+            item = self.session_list.item(i)
+            if count < 8:
+                item.setCheckState(Qt.CheckState.Checked)
+                count += 1
+            else:
+                item.setCheckState(Qt.CheckState.Unchecked)
+        self._update_plots()
+
+    def _clear_all(self) -> None:
+        """Clear all selections."""
+        for i in range(self.session_list.count()):
+            item = self.session_list.item(i)
+            item.setCheckState(Qt.CheckState.Unchecked)
+        self._update_plots()
+
+    def _delete_selected(self) -> None:
+        """Delete all checked sessions after confirmation."""
+        selected_ids = self._get_selected_session_ids()
+        if not selected_ids:
+            QMessageBox.information(self, "No Selection", "Check one or more sessions to delete.")
+            return
+
+        count = len(selected_ids)
+        msg = f"Delete {count} session{'s' if count > 1 else ''}?\n\nThis will permanently remove the session data."
+        reply = QMessageBox.question(
+            self,
+            "Confirm Delete",
+            msg,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        try:
+            with db.connect() as conn:
+                for session_id in selected_ids:
+                    db.delete_discharge_session(conn, session_id)
+                conn.commit()
+        except Exception as e:
+            QMessageBox.warning(self, "Error", f"Failed to delete sessions: {e}")
+            return
+
+        # Reload the list
+        self._load_sessions()
+        self._update_plots()
+
+    def _get_selected_session_ids(self) -> list[str]:
+        """Get IDs of selected sessions."""
+        selected = []
+        for i in range(self.session_list.count()):
+            item = self.session_list.item(i)
+            if item.checkState() == Qt.CheckState.Checked:
+                session_id = item.data(Qt.ItemDataRole.UserRole)
+                selected.append(session_id)
+        return selected[:8]  # Limit to 8
+
+    def _get_axis_config(self, key: str) -> tuple[str, str, float]:
+        """Get label, unit, scale for an axis field key."""
+        for k, label, unit, scale in AXIS_FIELDS:
+            if k == key:
+                return label, unit, scale
+        return key, "", 1
+
+    def _on_mouse_moved(self, pos) -> None:
+        """Handle mouse movement for crosshair and tooltip."""
+        if not self._curve_data:
+            return
+
+        # Map position to plot coordinates
+        if self.plot.sceneBoundingRect().contains(pos):
+            mouse_point = self.plot.vb.mapSceneToView(pos)
+            x = mouse_point.x()
+            y = mouse_point.y()
+
+            # Show crosshair
+            self.vline.setPos(x)
+            self.hline.setPos(y)
+            self.vline.setVisible(True)
+            self.hline.setVisible(True)
+
+            # Find nearest point on each curve and build tooltip
+            x_label, x_unit, _ = self._get_axis_config(self.x_axis_combo.currentData())
+            y_label, y_unit, _ = self._get_axis_config(self.y_axis_combo.currentData())
+
+            lines = [f"{x_label}: {x:.2f} {x_unit}"]
+            for x_vals, y_vals, name, color in self._curve_data:
+                if not x_vals:
+                    continue
+                # Find nearest x value
+                x_arr = np.array(x_vals)
+                idx = np.abs(x_arr - x).argmin()
+                y_at_x = y_vals[idx]
+                lines.append(f"<span style='color:{color}'>{name}: {y_at_x:.2f} {y_unit}</span>")
+
+            self.value_label.setHtml("<br>".join(lines))
+            self.value_label.setPos(x, y)
+            self.value_label.setVisible(True)
+        else:
+            self._hide_crosshair()
+
+    def _on_mouse_leave(self, event) -> None:
+        """Hide crosshair when mouse leaves."""
+        self._hide_crosshair()
+
+    def _hide_crosshair(self) -> None:
+        """Hide crosshair and tooltip."""
+        self.vline.setVisible(False)
+        self.hline.setVisible(False)
+        self.value_label.setVisible(False)
+
+    def _update_plots(self) -> None:
+        """Update plot with selected sessions and axes."""
+        # Clear existing curves and data
+        self.plot.clear()
+        self._curve_data = []
+
+        # Re-add crosshair items after clear
+        self.plot.addItem(self.vline, ignoreBounds=True)
+        self.plot.addItem(self.hline, ignoreBounds=True)
+        self.plot.addItem(self.value_label, ignoreBounds=True)
+
+        # Re-add legend
+        if self.plot.legend:
+            self.plot.legend.clear()
+
+        # Get selected axis fields
+        x_key = self.x_axis_combo.currentData()
+        y_key = self.y_axis_combo.currentData()
+
+        x_label, x_unit, x_scale = self._get_axis_config(x_key)
+        y_label, y_unit, y_scale = self._get_axis_config(y_key)
+
+        # Update axis labels
+        self.plot.setLabel("bottom", x_label, units=x_unit)
+        self.plot.setLabel("left", y_label, units=y_unit)
+
+        selected_ids = self._get_selected_session_ids()
+        if not selected_ids:
+            return
+
+        try:
+            with db.connect() as conn:
+                for i, session_id in enumerate(selected_ids):
+                    # Get session info for legend
+                    session = db.get_discharge_session(conn, session_id)
+                    if not session:
+                        continue
+
+                    # Get discharge data
+                    data = db.get_discharge_data(conn, session_id)
+                    if not data:
+                        continue
+
+                    # Extract arrays with scaling
+                    x_values = [d[x_key] * x_scale for d in data]
+                    y_values = [d[y_key] * y_scale for d in data]
+
+                    # Build legend name
+                    battery_name = "Unknown"
+                    if session.battery_id and session.battery_id in self._batteries:
+                        battery_name = self._batteries[session.battery_id].label
+                    date_str = session.started_at[:10] if session.started_at else ""
+                    legend_name = f"{battery_name} ({date_str})"
+
+                    color = CURVE_COLORS[i % len(CURVE_COLORS)]
+                    pen = pg.mkPen(color=color, width=2)
+
+                    self.plot.plot(
+                        x_values, y_values,
+                        pen=pen,
+                        name=legend_name
+                    )
+
+                    # Store data for tooltip lookup
+                    self._curve_data.append((x_values, y_values, legend_name, color))
+
+        except Exception:
+            pass  # Silently fail, plots just won't update

@@ -121,7 +121,9 @@ class BLEWorker(QObject):
                 self.error.emit(f"Poll error: {e}")
             await asyncio.sleep(interval)
 
-    async def start_discharge(self, current_A: float, cutoff_V: float) -> bool:
+    async def start_discharge(
+        self, current_A: float, cutoff_V: float, timeout_s: int = 14400
+    ) -> bool:
         """Start a discharge with the given settings.
 
         Returns True if device acknowledged the command.
@@ -130,7 +132,7 @@ class BLEWorker(QObject):
             self.error.emit("Not connected")
             return False
         try:
-            result = await self._device.start_discharge(current_A, cutoff_V)
+            result = await self._device.start_discharge(current_A, cutoff_V, timeout_s)
             if not result:
                 self.error.emit("Device did not acknowledge start command")
             return result

@@ -72,7 +72,11 @@ def encode_poll() -> bytes:
     return bytes.fromhex("0f04710000") + bytes([0x71])
 
 
-def encode_start_discharge(current_A: float = 1.5, cutoff_V: float = 10.5) -> bytes:
+def encode_start_discharge(
+    current_A: float = 1.5,
+    cutoff_V: float = 10.5,
+    timeout_s: int = 14400,
+) -> bytes:
     """Build the start discharge command.
 
     From PacketLogger captures (16 bytes each):
@@ -82,33 +86,40 @@ def encode_start_discharge(current_A: float = 1.5, cutoff_V: float = 10.5) -> by
         [0]      : 0x0F header
         [1]      : 0x0E length (total - 2 = 14)
         [2]      : 0x70 command (START_DISCHARGE)
-        [3:5]    : 0x0000 (unknown)
+        [3:5]    : 0x0000 (unknown/reserved)
         [5:7]    : cutoff voltage (big-endian, 0.1V units) e.g. 0x0069 = 10.5V
-        [7:9]    : 0x0000 (unknown)
-        [9:11]   : 0x3840 (unknown constant)
-        [11]     : 0x00 (unknown)
+        [7:9]    : 0x0000 (unknown/reserved)
+        [9:11]   : timeout (big-endian, seconds) e.g. 0x3840 = 14400s = 4 hours
+        [11]     : 0x00 (unknown/reserved, possibly mode byte?)
         [12]     : current setpoint (0.1A units) e.g. 0x0F = 1.5A, 0x19 = 2.5A
-        [13:15]  : 0x0000 (unknown)
+        [13:15]  : 0x0000 (unknown/reserved)
         [15]     : checksum
+
+    Args:
+        current_A: Discharge current in amps (0.1-25.5A range)
+        cutoff_V: Cutoff voltage in volts
+        timeout_s: Discharge timeout in seconds (default 14400 = 4 hours, max 65535)
 
     Checksum algorithm for cmd 0x70: (sum_of_bytes - 0x1D) & 0xFF
     """
     cutoff_raw = int(cutoff_V * 10)
     current_raw = int(current_A * 10)
+    timeout_raw = min(max(0, timeout_s), 65535)  # clamp to u16 range
 
     # Build frame: 16 bytes total
     frame = bytearray(16)
     frame[0] = HEADER
     frame[1] = 0x0E  # length field (total - 2 = 14)
     frame[2] = Cmd.START_DISCHARGE
-    frame[3:5] = b'\x00\x00'  # unknown
+    frame[3:5] = b'\x00\x00'  # unknown/reserved
     frame[5] = (cutoff_raw >> 8) & 0xFF
     frame[6] = cutoff_raw & 0xFF
-    frame[7:9] = b'\x00\x00'  # unknown
-    frame[9:11] = b'\x38\x40'  # unknown constant
-    frame[11] = 0x00  # unknown
+    frame[7:9] = b'\x00\x00'  # unknown/reserved
+    frame[9] = (timeout_raw >> 8) & 0xFF
+    frame[10] = timeout_raw & 0xFF
+    frame[11] = 0x00  # unknown/reserved (mode byte?)
     frame[12] = current_raw & 0xFF
-    frame[13:15] = b'\x00\x00'  # unknown
+    frame[13:15] = b'\x00\x00'  # unknown/reserved
     # frame[15] = checksum
 
     # Checksum for start discharge: (sum - 0x1D) & 0xFF
@@ -174,25 +185,28 @@ def decode_status(frame: Frame, t: float) -> Sample:
     """Decode a cmd=0x71 status response into a Sample.
 
     Status frame layout (36 bytes total, payload is 32 bytes):
+    Verified against BD380 display + app screenshots with ground truth values.
+
     Payload offsets (0-indexed from payload start, which is byte 3 of full frame):
         [0]      : ? (always 0x00)
         [1]      : state (0x01 = discharging, 0x02 = idle)
         [2:4]    : ? (always 0x0000)
-        [4:6]    : setpoint current (big-endian, units 0.1 A) e.g. 0x000F = 1.5 A
-        [6:8]    : cutoff voltage (big-endian, units 0.1 V) e.g. 0x0069 = 10.5 V
+        [4]      : setpoint current (SINGLE BYTE, 0.1A units) e.g. 0x14 = 20 = 2.0A
+        [5]      : ? (always 0x00)
+        [6:8]    : cutoff voltage (big-endian, 0.1V units) e.g. 0x006E = 110 = 11.0V
         [8:10]   : ? (always 0x0000)
-        [10:12]  : ? (often 0x3840)
-        [12:14]  : voltage (big-endian, units 0.01 V) e.g. 0x04D7 = 1239 = 12.39 V
-        [14:16]  : current (big-endian, mA) e.g. 0x0095 = 149 mA
-        [16:18]  : capacity (big-endian, mAh)
-        [18:20]  : ? (0x0000 when idle)
-        [20:22]  : resistance (big-endian, mΩ)? (0x383B = 14395 seems high, maybe 0.1 mΩ?)
-        [22]     : temperature (°C)
-        [23]     : temperature decimal or second sensor?
-        [24:26]  : ?
-        [26:28]  : ?
-        [28:30]  : elapsed time (big-endian, seconds)
-        [30:32]  : energy (big-endian, mWh)
+        [10:12]  : ? (constant 0x3840 = 14400 = 4 hours in seconds)
+        [12:14]  : voltage (big-endian, 0.01V units) e.g. 0x04C0 = 1216 = 12.16V
+        [14:16]  : current (big-endian, 10mA units) e.g. 0x00C7 = 199 = 1.99A
+        [16:18]  : ? (unknown, decreases over time)
+        [18:20]  : ? (always 0x0000)
+        [20:22]  : countdown timer (big-endian, seconds remaining)
+        [22]     : external temperature (°C) - probe
+        [23]     : internal temperature (°C) - device
+        [24:26]  : energy (big-endian, 0.1Wh units) e.g. 0x0001 = 0.1Wh
+        [26:28]  : ? (always 0x0000)
+        [28:30]  : capacity (big-endian, mAh)
+        [30:32]  : internal resistance (big-endian, mΩ)
     """
     p = frame.payload
     if len(p) < 32:
@@ -203,15 +217,21 @@ def decode_status(frame: Frame, t: float) -> Sample:
         return (p[offset] << 8) | p[offset + 1]
 
     state = p[1]
-    setpoint_raw = u16be(3)   # 0.1 A units -> [3:5] = 0x000F = 15 = 1.5A
-    cutoff_raw = u16be(6)     # 0.1 V units -> [6:8] = 0x0069 = 105 = 10.5V
-    voltage_raw = u16be(12)   # 0.01 V units -> [12:14] = 0x04D7 = 1239 = 12.39V
-    current_raw = u16be(14)   # 10mA units -> [14:16] e.g. 0x0096 = 150 = 1.5A
-    capacity_raw = u16be(16)  # mAh -> [16:18]
-    resistance_raw = u16be(20)  # mΩ -> [20:22]
-    temp = p[22]              # °C -> [22]
-    elapsed_raw = u16be(28)   # seconds -> [28:30]
-    energy_raw = u16be(30)    # mWh -> [30:32]
+    setpoint_raw = p[4]       # 0.1 A units, SINGLE BYTE at [4]
+    cutoff_raw = u16be(6)     # 0.1 V units -> [6:8]
+    voltage_raw = u16be(12)   # 0.01 V units -> [12:14]
+    current_raw = u16be(14)   # 10mA units -> [14:16]
+    # Note: [16:18] is unknown (decreases over time), NOT capacity
+    # Note: [20:22] is countdown timer (seconds remaining)
+    temp_ext = p[22]          # °C -> [22] external temp (probe)
+    temp_int = p[23]          # °C -> [23] internal temp (device)
+    energy_raw = u16be(24)    # 0.1Wh units -> [24:26]
+    capacity_raw = u16be(28)  # mAh -> [28:30]
+    resistance_raw = u16be(30)  # mΩ -> [30:32]
+
+    # Calculate elapsed from countdown timer (initial 14400s - remaining)
+    timer_remaining = u16be(20)
+    elapsed_s = 14400 - timer_remaining if timer_remaining <= 14400 else 0
 
     return Sample(
         t=t,
@@ -219,10 +239,10 @@ def decode_status(frame: Frame, t: float) -> Sample:
         voltage_mV=voltage_raw * 10,  # 0.01V -> mV
         current_mA=current_raw * 10,  # 10mA units -> mA
         capacity_mAh=capacity_raw,
-        energy_mWh=energy_raw,
-        temp_C=temp,
+        energy_mWh=energy_raw * 100,  # 0.1Wh -> mWh
+        temp_C=temp_int,              # use internal temp (device)
         resistance_mOhm=resistance_raw,
-        elapsed_s=elapsed_raw,
+        elapsed_s=elapsed_s,
         cutoff_V=cutoff_raw / 10.0,
         setpoint_A=setpoint_raw / 10.0,
         raw_hex=frame.raw.hex(),
