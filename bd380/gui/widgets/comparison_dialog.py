@@ -9,6 +9,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
+    QDialogButtonBox,
     QHBoxLayout,
     QLabel,
     QListWidget,
@@ -37,7 +38,7 @@ AXIS_FIELDS = [
     ("resistance_mOhm", "Resistance", "mΩ", 1),
 ]
 
-# Colors for different curves (up to 8)
+# Colors for different curves (30 distinct colors)
 CURVE_COLORS = [
     "#e74c3c",  # Red
     "#3498db",  # Blue
@@ -47,7 +48,96 @@ CURVE_COLORS = [
     "#1abc9c",  # Teal
     "#e91e63",  # Pink
     "#795548",  # Brown
+    "#00bcd4",  # Cyan
+    "#cddc39",  # Lime
+    "#ff5722",  # Deep Orange
+    "#607d8b",  # Blue Grey
+    "#8bc34a",  # Light Green
+    "#ffc107",  # Amber
+    "#673ab7",  # Deep Purple
+    "#03a9f4",  # Light Blue
+    "#ff9800",  # Orange
+    "#4caf50",  # Green
+    "#f44336",  # Red
+    "#2196f3",  # Blue
+    "#ffeb3b",  # Yellow
+    "#9c27b0",  # Purple
+    "#00e676",  # Green Accent
+    "#ff4081",  # Pink Accent
+    "#18ffff",  # Cyan Accent
+    "#76ff03",  # Light Green Accent
+    "#ffab40",  # Orange Accent
+    "#536dfe",  # Indigo Accent
+    "#b388ff",  # Purple Accent
+    "#64ffda",  # Teal Accent
 ]
+
+MAX_SELECTIONS = 30
+
+
+class BatterySelectDialog(QDialog):
+    """Simple dialog to select a battery from a list."""
+
+    def __init__(self, parent, batteries: dict[str, Battery]) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Select Battery")
+        self.setMinimumWidth(300)
+        self._batteries = batteries
+        self._selected_id: str | None = None
+        self._selected_name: str | None = None
+        self._setup_ui()
+
+    def _setup_ui(self) -> None:
+        layout = QVBoxLayout(self)
+
+        layout.addWidget(QLabel("Select a battery:"))
+
+        self.battery_list = QListWidget()
+        self.battery_list.itemDoubleClicked.connect(self._on_double_click)
+
+        # Add "Unassigned" option first
+        unassigned = QListWidgetItem("(Unassigned)")
+        unassigned.setData(Qt.ItemDataRole.UserRole, None)
+        self.battery_list.addItem(unassigned)
+
+        # Add batteries sorted by label
+        for battery in sorted(self._batteries.values(), key=lambda b: b.label.lower()):
+            display = battery.label
+            if battery.nominal_Ah:
+                display += f" ({battery.nominal_Ah:.0f}Ah)"
+            item = QListWidgetItem(display)
+            item.setData(Qt.ItemDataRole.UserRole, battery.id)
+            self.battery_list.addItem(item)
+
+        layout.addWidget(self.battery_list)
+
+        # Buttons
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _on_double_click(self, item: QListWidgetItem) -> None:
+        """Accept on double-click."""
+        self.accept()
+
+    def accept(self) -> None:
+        """Store selection before accepting."""
+        item = self.battery_list.currentItem()
+        if item:
+            self._selected_id = item.data(Qt.ItemDataRole.UserRole)
+            self._selected_name = item.text()
+        super().accept()
+
+    @property
+    def selected_battery_id(self) -> str | None:
+        return self._selected_id
+
+    @property
+    def selected_battery_name(self) -> str | None:
+        return self._selected_name
 
 
 class ComparisonDialog(QDialog):
@@ -90,10 +180,16 @@ class ComparisonDialog(QDialog):
         btn_layout.addWidget(self.clear_btn)
         left_layout.addLayout(btn_layout)
 
-        # Buttons row 2: delete
-        self.delete_btn = QPushButton("Delete Selected")
+        # Buttons row 2: edit / delete
+        btn_layout2 = QHBoxLayout()
+        self.change_battery_btn = QPushButton("Change Battery")
+        self.change_battery_btn.clicked.connect(self._change_battery)
+        self.change_battery_btn.setToolTip("Change the battery assignment for checked sessions")
+        self.delete_btn = QPushButton("Delete")
         self.delete_btn.clicked.connect(self._delete_selected)
-        left_layout.addWidget(self.delete_btn)
+        btn_layout2.addWidget(self.change_battery_btn)
+        btn_layout2.addWidget(self.delete_btn)
+        left_layout.addLayout(btn_layout2)
 
         # Right side: axis selectors + plot
         right_panel = QWidget()
@@ -197,9 +293,16 @@ class ComparisonDialog(QDialog):
             # Add battery header
             battery_name = "Unknown Battery"
             if battery_id != "unknown" and battery_id in self._batteries:
-                battery_name = self._batteries[battery_id].label
+                battery = self._batteries[battery_id]
+                battery_name = battery.label
+                if battery.manufacturer:
+                    battery_name += f" [{battery.manufacturer}]"
+                if battery.model:
+                    battery_name += f" ({battery.model})"
+                if battery.nominal_Ah:
+                    battery_name += f" {battery.nominal_Ah:.0f}Ah"
 
-            header = QListWidgetItem(f"── {battery_name} ──")
+            header = QListWidgetItem(f"{battery_name}")
             header.setFlags(Qt.ItemFlag.NoItemFlags)  # Not selectable or checkable
             header.setBackground(Qt.GlobalColor.darkGray)
             header.setForeground(Qt.GlobalColor.white)
@@ -242,14 +345,14 @@ class ComparisonDialog(QDialog):
         self._update_plots()
 
     def _select_all(self) -> None:
-        """Select all sessions (up to 8)."""
+        """Select all sessions (up to MAX_SELECTIONS)."""
         count = 0
         for i in range(self.session_list.count()):
             item = self.session_list.item(i)
             # Skip header items (not checkable)
             if not (item.flags() & Qt.ItemFlag.ItemIsUserCheckable):
                 continue
-            if count < 8:
+            if count < MAX_SELECTIONS:
                 item.setCheckState(Qt.CheckState.Checked)
                 count += 1
             else:
@@ -299,6 +402,47 @@ class ComparisonDialog(QDialog):
         self._load_sessions()
         self._update_plots()
 
+    def _change_battery(self) -> None:
+        """Change the battery assignment for checked sessions."""
+        selected_ids = self._get_selected_session_ids()
+        if not selected_ids:
+            QMessageBox.information(self, "No Selection", "Check one or more sessions to change.")
+            return
+
+        # Show dialog to select battery
+        dialog = BatterySelectDialog(self, self._batteries)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        new_battery_id = dialog.selected_battery_id
+        new_battery_name = dialog.selected_battery_name or "Unassigned"
+
+        count = len(selected_ids)
+        msg = f"Change {count} session{'s' if count > 1 else ''} to battery '{new_battery_name}'?"
+        reply = QMessageBox.question(
+            self,
+            "Confirm Change",
+            msg,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        try:
+            with db.connect() as conn:
+                for session_id in selected_ids:
+                    db.update_session_battery(conn, session_id, new_battery_id)
+                conn.commit()
+        except Exception as e:
+            QMessageBox.warning(self, "Error", f"Failed to update sessions: {e}")
+            return
+
+        # Reload the list
+        self._load_sessions()
+        self._update_plots()
+
     def _get_selected_session_ids(self) -> list[str]:
         """Get IDs of selected sessions."""
         selected = []
@@ -310,7 +454,7 @@ class ComparisonDialog(QDialog):
             if item.checkState() == Qt.CheckState.Checked:
                 session_id = item.data(Qt.ItemDataRole.UserRole)
                 selected.append(session_id)
-        return selected[:8]  # Limit to 8
+        return selected[:MAX_SELECTIONS]
 
     def _get_axis_config(self, key: str) -> tuple[str, str, float]:
         """Get label, unit, scale for an axis field key."""

@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS battery (
     manufacturer    TEXT,
     model           TEXT,
     nominal_Ah      REAL,
+    year            INTEGER,
     purchased_on    TEXT,
     retired_on      TEXT,
     notes           TEXT,
@@ -97,6 +98,17 @@ def utcnow_iso() -> str:
 def init_schema(conn: sqlite3.Connection) -> None:
     """Create tables if they don't exist (idempotent)."""
     conn.executescript(_SCHEMA)
+    _migrate_schema(conn)
+
+
+def _migrate_schema(conn: sqlite3.Connection) -> None:
+    """Apply any necessary schema migrations."""
+    # Check if 'year' column exists in battery table
+    cursor = conn.execute("PRAGMA table_info(battery)")
+    columns = {row[1] for row in cursor.fetchall()}
+
+    if "year" not in columns:
+        conn.execute("ALTER TABLE battery ADD COLUMN year INTEGER")
 
 
 @contextmanager
@@ -137,6 +149,7 @@ def create_battery(
     manufacturer: str | None = None,
     model: str | None = None,
     nominal_Ah: float | None = None,
+    year: int | None = None,
     purchased_on: str | None = None,
     notes: str | None = None,
 ) -> str:
@@ -145,10 +158,10 @@ def create_battery(
     now = utcnow_iso()
     conn.execute(
         """
-        INSERT INTO battery (id, label, manufacturer, model, nominal_Ah, purchased_on, notes, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO battery (id, label, manufacturer, model, nominal_Ah, year, purchased_on, notes, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        (battery_id, label, manufacturer, model, nominal_Ah, purchased_on, notes, now, now),
+        (battery_id, label, manufacturer, model, nominal_Ah, year, purchased_on, notes, now, now),
     )
     return battery_id
 
@@ -352,6 +365,20 @@ def delete_discharge_session(conn: sqlite3.Connection, session_id: str) -> bool:
     # Delete data first (CASCADE should handle this, but be explicit)
     conn.execute("DELETE FROM discharge_data WHERE session_id = ?", (session_id,))
     cursor = conn.execute("DELETE FROM discharge_session WHERE id = ?", (session_id,))
+    return cursor.rowcount > 0
+
+
+def update_session_battery(
+    conn: sqlite3.Connection,
+    session_id: str,
+    battery_id: str | None,
+) -> bool:
+    """Update a session's battery assignment. Returns True if updated."""
+    now = utcnow_iso()
+    cursor = conn.execute(
+        "UPDATE discharge_session SET battery_id = ?, updated_at = ? WHERE id = ?",
+        (battery_id, now, session_id),
+    )
     return cursor.rowcount > 0
 
 

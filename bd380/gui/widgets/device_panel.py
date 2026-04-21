@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QGroupBox,
     QHBoxLayout,
@@ -58,12 +59,19 @@ class DevicePanel(QGroupBox):
         connect_row.addWidget(self.connect_btn)
         connect_row.addWidget(self.disconnect_btn)
 
-        # Status label
+        # Status row with auto-reconnect checkbox
+        status_row = QHBoxLayout()
         self.status_label = QLabel("Status: Disconnected")
+        self.auto_reconnect_checkbox = QCheckBox("Auto-reconnect")
+        self.auto_reconnect_checkbox.setChecked(True)
+        self.auto_reconnect_checkbox.setToolTip("Automatically attempt to reconnect if connection is lost")
+        status_row.addWidget(self.status_label)
+        status_row.addStretch()
+        status_row.addWidget(self.auto_reconnect_checkbox)
 
         layout.addLayout(scan_row)
         layout.addLayout(connect_row)
-        layout.addWidget(self.status_label)
+        layout.addLayout(status_row)
 
         # Enable connect button when device is selected
         self.device_combo.currentIndexChanged.connect(self._on_device_selected)
@@ -118,6 +126,11 @@ class DevicePanel(QGroupBox):
                 return text.rsplit(" (", 1)[0]
             return text
         return None
+
+    @property
+    def auto_reconnect_enabled(self) -> bool:
+        """Check if auto-reconnect is enabled."""
+        return self.auto_reconnect_checkbox.isChecked()
 
     def set_scanning(self, scanning: bool) -> None:
         """Update UI to reflect scanning state."""

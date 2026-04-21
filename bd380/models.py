@@ -16,6 +16,7 @@ class Battery:
     manufacturer: Optional[str] = None
     model: Optional[str] = None
     nominal_Ah: Optional[float] = None
+    year: Optional[int] = None
     purchased_on: Optional[str] = None
     retired_on: Optional[str] = None
     notes: Optional[str] = None

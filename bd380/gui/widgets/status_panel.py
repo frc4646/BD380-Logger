@@ -16,8 +16,6 @@ class StatusPanel(QGroupBox):
 
     def __init__(self) -> None:
         super().__init__("Live Values")
-        self._elapsed_seconds = 0  # Track elapsed time only during discharge
-        self._last_sample_t: float | None = None
         self._setup_ui()
 
     def _setup_ui(self) -> None:
@@ -53,18 +51,10 @@ class StatusPanel(QGroupBox):
         self.temp_value.setText(f"{sample.temp_C} °C")
         self.resistance_value.setText(f"{sample.resistance_mOhm} mΩ")
 
-        # Track elapsed time only when discharging
-        if sample.state == 1:  # DISCHARGING
-            if self._last_sample_t is not None:
-                delta = sample.t - self._last_sample_t
-                if delta > 0:
-                    self._elapsed_seconds += delta
-        self._last_sample_t = sample.t
-
-        # Format elapsed time as MM:SS
-        elapsed_int = int(self._elapsed_seconds)
-        minutes = elapsed_int // 60
-        seconds = elapsed_int % 60
+        # Use device's elapsed time directly - survives connection drops
+        elapsed_s = sample.elapsed_s
+        minutes = elapsed_s // 60
+        seconds = elapsed_s % 60
         self.elapsed_value.setText(f"{minutes:02d}:{seconds:02d}")
 
         # State with color coding
@@ -98,6 +88,3 @@ class StatusPanel(QGroupBox):
         self.elapsed_value.setText("--:--")
         self.state_value.setText("UNKNOWN")
         self.state_value.setStyleSheet("font-weight: bold; font-size: 14px;")
-        # Reset elapsed tracking
-        self._elapsed_seconds = 0
-        self._last_sample_t = None

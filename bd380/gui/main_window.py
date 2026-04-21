@@ -332,29 +332,70 @@ class MainWindow(QMainWindow):
         self._update_status_bar()
 
     def _on_connection_lost(self) -> None:
-        """Handle unexpected connection loss - show reconnect option."""
-        from PySide6.QtWidgets import QMessageBox
-
+        """Handle unexpected connection loss - auto-reconnect or prompt user."""
         # Don't end the session - we want to resume it
         # Just update state to show we're disconnected
         self.state.connection_state = ConnectionState.DISCONNECTED
-        self.status_panel.clear()
         self._update_status_bar()
 
-        # Ask user if they want to reconnect
         last_addr = self.ble_worker.last_address
-        if last_addr:
-            reply = QMessageBox.question(
-                self,
-                "Connection Lost",
-                f"Lost connection to {last_addr}.\n\n"
-                "Would you like to reconnect?\n"
-                "(Session data will continue from where it left off)",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.Yes,
-            )
-            if reply == QMessageBox.Yes:
-                self._do_reconnect()
+        if not last_addr:
+            return
+
+        # Check if auto-reconnect is enabled
+        if self.device_panel.auto_reconnect_enabled:
+            self._start_auto_reconnect()
+        else:
+            self._prompt_manual_reconnect(last_addr)
+
+    def _start_auto_reconnect(self) -> None:
+        """Start automatic reconnection attempts."""
+        self._reconnect_attempts = 0
+        self._max_reconnect_attempts = 10
+        self._reconnect_delay = 2.0  # seconds between attempts
+        self._do_auto_reconnect_attempt()
+
+    def _do_auto_reconnect_attempt(self) -> None:
+        """Attempt a single auto-reconnect."""
+        self._reconnect_attempts += 1
+        self.status_bar.showMessage(
+            f"Auto-reconnecting... (attempt {self._reconnect_attempts}/{self._max_reconnect_attempts})"
+        )
+        asyncio.create_task(self._auto_reconnect_sequence())
+
+    async def _auto_reconnect_sequence(self) -> None:
+        """Async reconnect with retry on failure."""
+        success = await self.ble_worker.reconnect()
+        if success:
+            await self.ble_worker.start_polling(interval=1.0)
+            self.status_bar.showMessage("Reconnected successfully", 3000)
+        else:
+            # Retry if we haven't exceeded max attempts
+            if self._reconnect_attempts < self._max_reconnect_attempts:
+                await asyncio.sleep(self._reconnect_delay)
+                # Check if still disconnected and auto-reconnect still enabled
+                if (self.state.connection_state == ConnectionState.DISCONNECTED
+                        and self.device_panel.auto_reconnect_enabled):
+                    self._do_auto_reconnect_attempt()
+            else:
+                # Give up and prompt user
+                self._prompt_manual_reconnect(self.ble_worker.last_address)
+
+    def _prompt_manual_reconnect(self, address: str) -> None:
+        """Show dialog asking user if they want to reconnect."""
+        from PySide6.QtWidgets import QMessageBox
+
+        reply = QMessageBox.question(
+            self,
+            "Connection Lost",
+            f"Lost connection to {address}.\n\n"
+            "Would you like to reconnect?\n"
+            "(Session data will continue from where it left off)",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            self._do_reconnect()
 
     def _on_sample(self, sample: Sample) -> None:
         # Update state (which updates device state)

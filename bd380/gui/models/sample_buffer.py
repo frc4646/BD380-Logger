@@ -31,24 +31,15 @@ class SampleBuffer:
         self._capacities: deque[float] = deque(maxlen=max_samples)
         self._energies: deque[float] = deque(maxlen=max_samples)
         self._powers: deque[float] = deque(maxlen=max_samples)
-        self._elapsed_time = 0.0  # Track time only during discharge
-        self._last_sample_t: float | None = None
 
     def append(self, sample: Sample) -> None:
         """Add a sample to the buffer (only when discharging)."""
         # Only record data when discharging (state == 1)
         if sample.state != 1:
-            self._last_sample_t = sample.t
             return
 
-        # Calculate elapsed time during discharge
-        if self._last_sample_t is not None:
-            delta = sample.t - self._last_sample_t
-            if delta > 0:
-                self._elapsed_time += delta
-        self._last_sample_t = sample.t
-
-        self._times.append(self._elapsed_time)
+        # Use device's elapsed time directly - survives connection drops
+        self._times.append(float(sample.elapsed_s))
         voltage_V = sample.voltage_mV / 1000.0
         current_A = sample.current_mA / 1000.0
         self._voltages.append(voltage_V)
@@ -65,8 +56,6 @@ class SampleBuffer:
         self._capacities.clear()
         self._energies.clear()
         self._powers.clear()
-        self._elapsed_time = 0.0
-        self._last_sample_t = None
 
     def __len__(self) -> int:
         return len(self._times)
