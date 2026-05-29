@@ -8,6 +8,8 @@ version = "0.0.1"
 description = "Data logger for the SkyRC BD380 battery discharger/analyzer"
 readme = "README.md"
 requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
 dependencies = [
     "bleak>=0.22",
     "typer>=0.12",

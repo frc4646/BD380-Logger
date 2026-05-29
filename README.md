@@ -88,3 +88,7 @@ scripts/probe.py   # raw notification dumper
 docs/protocol.md   # living protocol notes
 tests/             # pytest, fixture-based decode tests
 ```
+
+## License
+
+MIT — see [LICENSE](LICENSE). Same license as [kroimon/skyrc-ble](https://github.com/kroimon/skyrc-ble), which this project draws protocol cues from.
