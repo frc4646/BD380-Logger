@@ -68,3 +68,15 @@ def save_discharge_settings(current_A: float, cutoff_V: float, timeout_s: int) -
     config["discharge_cutoff_V"] = cutoff_V
     config["discharge_timeout_s"] = timeout_s
     save_config(config)
+
+
+def get_setting(key: str, default: Any = None) -> Any:
+    """Read a single GUI setting."""
+    return load_config().get(key, default)
+
+
+def set_setting(key: str, value: Any) -> None:
+    """Persist a single GUI setting."""
+    config = load_config()
+    config[key] = value
+    save_config(config)

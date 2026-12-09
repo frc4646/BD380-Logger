@@ -14,6 +14,9 @@ dependencies = [
     "bleak>=0.22",
     "typer>=0.12",
     "python-ulid>=3.0",
+    "PySide6>=6.6",
+    "pyqtgraph>=0.13",
+    "qasync>=0.27",
 ]
 
 [project.optional-dependencies]
@@ -21,11 +24,8 @@ dev = [
     "pytest>=8",
     "ruff>=0.5",
 ]
-gui = [
-    "PySide6>=6.6",
-    "pyqtgraph>=0.13",
-    "qasync>=0.27",
-]
+# Kept so existing `pip install -e ".[gui]"` instructions still work; the GUI is now a default dependency.
+gui = []
 
 [project.scripts]
 bd380 = "bd380.cli:app"

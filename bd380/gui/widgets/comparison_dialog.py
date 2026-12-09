@@ -6,7 +6,9 @@ from datetime import datetime, timezone
 
 import numpy as np
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor, QKeySequence
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -22,8 +24,13 @@ from PySide6.QtWidgets import (
 )
 import pyqtgraph as pg
 
-from bd380 import db
+from bd380 import db, health, reference
 from bd380.models import Battery, DischargeSession
+
+from .. import plot_theme
+from ..config import get_setting, set_setting
+from ..formatting import session_line
+from .history_panel import style_session_item
 
 
 # Axis field configuration: key -> (label, unit, scale factor)
@@ -73,6 +80,14 @@ CURVE_COLORS = [
 ]
 
 MAX_SELECTIONS = 30
+MAX_REFERENCES = 3  # one reference per distinct test setting among the checked runs
+
+# X fields the reference curve can be drawn against (only with voltage on Y).
+REFERENCE_X = {
+    "elapsed_s": lambda curve: curve.seconds(),
+    "capacity_mAh": lambda curve: curve.ah,
+    "energy_mWh": lambda curve: curve.wh(),
+}
 
 
 class BatterySelectDialog(QDialog):
@@ -160,6 +175,7 @@ class ComparisonDialog(QDialog):
 
         # Left side: session selection
         left_panel = QWidget()
+        self.left_panel = left_panel
         left_layout = QVBoxLayout(left_panel)
         left_layout.setContentsMargins(0, 0, 0, 0)
 
@@ -216,11 +232,28 @@ class ComparisonDialog(QDialog):
         self.y_axis_combo.currentIndexChanged.connect(self._update_plots)
         axis_row.addWidget(self.y_axis_combo)
 
+        axis_row.addSpacing(20)
+        self.reference_check = QCheckBox("Show reference")
+        self.reference_check.setChecked(bool(get_setting("show_reference", True)))
+        self.reference_check.setToolTip(
+            "What a typical healthy battery does at each checked run's test settings "
+            "(voltage against time, capacity or energy)"
+        )
+        self.reference_check.toggled.connect(self._on_reference_toggled)
+        axis_row.addWidget(self.reference_check)
         axis_row.addStretch()
+        self.full_screen_btn = QPushButton("Full Screen")
+        self.full_screen_btn.setToolTip("Show only the graph, full screen (⌃⌘F)")
+        self.full_screen_btn.setShortcut(QKeySequence(QKeySequence.StandardKey.FullScreen))
+        self.full_screen_btn.clicked.connect(self._toggle_full_screen)
+        axis_row.addWidget(self.full_screen_btn)
+        self._restore_state = None  # window state to return to; None when not full screen
+
         right_layout.addLayout(axis_row)
 
         # Plot widget - single configurable plot
         self.graphics_widget = pg.GraphicsLayoutWidget()
+        plot_theme.register(self.graphics_widget)
         self.plot = self.graphics_widget.addPlot()
         self.plot.showGrid(x=True, y=True, alpha=0.3)
         self.plot.addLegend()
@@ -238,6 +271,11 @@ class ComparisonDialog(QDialog):
         self.value_label.setFont(pg.QtGui.QFont("Menlo", 9))
         self.plot.addItem(self.value_label, ignoreBounds=True)
         self.value_label.setVisible(False)
+
+        # A dot on each curve where it crosses the cursor
+        self.markers = pg.ScatterPlotItem(size=9, pen=pg.mkPen("w", width=1.5))
+        self.markers.setZValue(20)
+        self.plot.addItem(self.markers, ignoreBounds=True)
 
         # Connect mouse events
         self.plot.scene().sigMouseMoved.connect(self._on_mouse_moved)
@@ -310,34 +348,13 @@ class ComparisonDialog(QDialog):
 
             # Add sessions under this battery
             for session in sessions:
-                # Format date (convert UTC to local time)
-                date_str = "?"
-                time_str = ""
-                if session.started_at:
-                    try:
-                        utc_dt = datetime.fromisoformat(session.started_at.replace("Z", "+00:00"))
-                        if utc_dt.tzinfo is None:
-                            utc_dt = utc_dt.replace(tzinfo=timezone.utc)
-                        local_dt = utc_dt.astimezone()
-                        date_str = local_dt.strftime("%Y-%m-%d")
-                        time_str = local_dt.strftime("%H:%M")
-                    except ValueError:
-                        date_str = session.started_at[:10]
-                        if len(session.started_at) > 16:
-                            time_str = session.started_at[11:16]
-
-                # Show capacity if available (in Ah)
-                capacity_str = ""
-                if session.delivered_mAh:
-                    capacity_Ah = session.delivered_mAh / 1000.0
-                    capacity_str = f" | {capacity_Ah:.3f} Ah"
-
-                display = f"  {date_str} {time_str}{capacity_str}"
+                display = f"  {session_line(session)}"
 
                 item = QListWidgetItem(display)
                 item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
                 item.setCheckState(Qt.CheckState.Unchecked)
                 item.setData(Qt.ItemDataRole.UserRole, session.id)
+                style_session_item(item, session)
                 self.session_list.addItem(item)
 
     def _on_selection_changed(self, item: QListWidgetItem) -> None:
@@ -484,7 +501,8 @@ class ComparisonDialog(QDialog):
             x_label, x_unit, _ = self._get_axis_config(self.x_axis_combo.currentData())
             y_label, y_unit, _ = self._get_axis_config(self.y_axis_combo.currentData())
 
-            lines = [f"{x_label}: {x:.2f} {x_unit}"]
+            lines = [f"<b>{x_label}: {x:.2f} {x_unit}</b>"]
+            spots = []
             for x_vals, y_vals, name, color in self._curve_data:
                 if not x_vals:
                     continue
@@ -496,23 +514,15 @@ class ComparisonDialog(QDialog):
                 x_arr = np.array(x_vals)
                 idx = np.abs(x_arr - x).argmin()
                 y_at_x = y_vals[idx]
+                spots.append({"pos": (x_vals[idx], y_at_x), "brush": pg.mkBrush(color)})
                 lines.append(f"<span style='color:{color}'>{name}: {y_at_x:.2f} {y_unit}</span>")
 
+            plot_theme.style_readout(self.value_label)
             self.value_label.setHtml("<br>".join(lines))
+            self.markers.setData(spots)
+            self.markers.setVisible(bool(spots))
 
-            # Adjust anchor based on position to prevent running offscreen
-            view_range = self.plot.viewRange()
-            x_range = view_range[0]
-            y_range = view_range[1]
-            x_mid = (x_range[0] + x_range[1]) / 2
-            y_mid = (y_range[0] + y_range[1]) / 2
-
-            # Anchor: (0,0)=top-left, (1,1)=bottom-right
-            anchor_x = 1 if x > x_mid else 0  # Right side: anchor right
-            anchor_y = 0 if y > y_mid else 1  # Top half: anchor top
-            self.value_label.setAnchor((anchor_x, anchor_y))
-
-            self.value_label.setPos(x, y)
+            plot_theme.place_readout(self.value_label, self.plot, x, y)
             self.value_label.setVisible(True)
         else:
             self._hide_crosshair()
@@ -526,6 +536,57 @@ class ComparisonDialog(QDialog):
         self.vline.setVisible(False)
         self.hline.setVisible(False)
         self.value_label.setVisible(False)
+        self.markers.setVisible(False)
+
+    def _toggle_full_screen(self) -> None:
+        if self._restore_state is None:
+            self._restore_state = self.windowState()
+            self.left_panel.hide()
+            self.showFullScreen()
+            self.full_screen_btn.setText("Exit Full Screen")
+            self.full_screen_btn.setToolTip("Back to the normal layout (Esc)")
+        else:
+            self.left_panel.show()
+            self.setWindowState(self._restore_state)
+            self._restore_state = None
+            self.full_screen_btn.setText("Full Screen")
+            self.full_screen_btn.setToolTip("Show only the graph, full screen (⌃⌘F)")
+        # setText() resets a button's shortcut to its mnemonic, so set it again.
+        self.full_screen_btn.setShortcut(QKeySequence(QKeySequence.StandardKey.FullScreen))
+
+    def keyPressEvent(self, event) -> None:
+        # In full screen, Esc leaves full screen instead of closing the dialog.
+        if event.key() == Qt.Key.Key_Escape and self._restore_state is not None:
+            self._toggle_full_screen()
+            return
+        super().keyPressEvent(event)
+
+    def _on_reference_toggled(self, checked: bool) -> None:
+        set_setting("show_reference", checked)
+        self._update_plots()
+
+    def _plot_references(self, conn, sessions: list[DischargeSession], x_key: str) -> None:
+        """Draw the reference curve for each distinct test setting among ``sessions``."""
+        conditions: list[health.Conditions] = []
+        for session in sessions:
+            cond = health.conditions_of(session)
+            if None not in cond and cond not in conditions:
+                conditions.append(cond)
+        color = QColor(plot_theme.colors()[1])
+        color.setAlpha(150)
+        for cond in conditions[:MAX_REFERENCES]:
+            curve = reference.reference_curve(conn, *cond)
+            if curve is None:
+                continue
+            xs = REFERENCE_X[x_key](curve)
+            item = self.plot.plot(
+                xs, curve.volts,
+                pen=pg.mkPen(color=color, width=3, style=Qt.PenStyle.DashDotLine),
+                name=curve.title,
+            )
+            item.setZValue(-10)
+            short = f"Reference {health.describe(curve.conditions)}"
+            self._curve_data.append((list(xs), list(curve.volts), short, color.name()))
 
     def _update_plots(self) -> None:
         """Update plot with selected sessions and axes."""
@@ -537,6 +598,7 @@ class ComparisonDialog(QDialog):
         self.plot.addItem(self.vline, ignoreBounds=True)
         self.plot.addItem(self.hline, ignoreBounds=True)
         self.plot.addItem(self.value_label, ignoreBounds=True)
+        self.plot.addItem(self.markers, ignoreBounds=True)
 
         # Re-add legend
         if self.plot.legend:
@@ -552,6 +614,10 @@ class ComparisonDialog(QDialog):
         # Update axis labels
         self.plot.setLabel("bottom", x_label, units=x_unit)
         self.plot.setLabel("left", y_label, units=y_unit)
+
+        reference_applies = y_key == "voltage_mV" and x_key in REFERENCE_X
+        self.reference_check.setEnabled(reference_applies)
+        plotted: list[DischargeSession] = []
 
         selected_ids = self._get_selected_session_ids()
         if not selected_ids:
@@ -602,6 +668,10 @@ class ComparisonDialog(QDialog):
 
                     # Store data for tooltip lookup
                     self._curve_data.append((x_values, y_values, legend_name, color))
+                    plotted.append(session)
+
+                if reference_applies and self.reference_check.isChecked():
+                    self._plot_references(conn, plotted, x_key)
 
         except Exception:
             pass  # Silently fail, plots just won't update

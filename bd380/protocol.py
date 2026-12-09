@@ -19,6 +19,8 @@ from dataclasses import dataclass
 from enum import IntEnum
 
 HEADER = 0x0F
+MAX_CURRENT_RAW = 0xFF  # current setpoint is one byte of 0.1 A: 25.5 A max over BLE
+MAX_CURRENT_A = MAX_CURRENT_RAW / 10
 
 
 class ProtocolError(ValueError):
@@ -102,8 +104,13 @@ def encode_start_discharge(
 
     Checksum algorithm for cmd 0x70: (sum_of_bytes - 0x1D) & 0xFF
     """
-    cutoff_raw = int(cutoff_V * 10)
-    current_raw = int(current_A * 10)
+    cutoff_raw = round(cutoff_V * 10)
+    current_raw = round(current_A * 10)  # round, not int: int(2.3 * 10) is 22
+    if not 1 <= current_raw <= MAX_CURRENT_RAW:
+        # The setpoint is one byte; anything larger would silently wrap (30 A → 4.4 A).
+        raise ValueError(
+            f"Discharge current {current_A} A is outside 0.1–{MAX_CURRENT_A} A"
+        )
     timeout_raw = min(max(0, timeout_s), 65535)  # clamp to u16 range
 
     # Build frame: 16 bytes total
@@ -173,7 +180,8 @@ class Sample:
     current_mA: int = 0
     capacity_mAh: int = 0
     energy_mWh: int = 0
-    temp_C: int = 0
+    temp_C: int = 0  # device internal temperature
+    temp_ext_C: int = 0  # external probe temperature
     resistance_mOhm: int = 0
     elapsed_s: int = 0
     cutoff_V: float = 0.0
@@ -241,6 +249,7 @@ def decode_status(frame: Frame, t: float) -> Sample:
         capacity_mAh=capacity_raw,
         energy_mWh=energy_raw * 100,  # 0.1Wh -> mWh
         temp_C=temp_int,              # use internal temp (device)
+        temp_ext_C=temp_ext,
         resistance_mOhm=resistance_raw,
         elapsed_s=elapsed_s,
         cutoff_V=cutoff_raw / 10.0,

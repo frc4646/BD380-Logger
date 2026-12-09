@@ -202,3 +202,13 @@ def test_encode_start_discharge_default_timeout():
     frame = encode_start_discharge(1.5, 10.5)
     assert frame[9] == 0x38
     assert frame[10] == 0x40  # 14400 = 0x3840
+
+
+def test_start_discharge_current_limits():
+    # The setpoint is one byte of 0.1 A; larger values must not silently wrap.
+    assert encode_start_discharge(current_A=25.5)[12] == 255
+    assert encode_start_discharge(current_A=15.0)[12] == 150
+    assert encode_start_discharge(current_A=2.3)[12] == 23  # int(2.3 * 10) would be 22
+    for bad in (25.6, 30.0, 0.0):
+        with pytest.raises(ValueError):
+            encode_start_discharge(current_A=bad)

@@ -56,6 +56,8 @@ class DischargeSession:
     notes: Optional[str] = None
     created_at: str = ""
     updated_at: str = ""
+    timeout_s: Optional[int] = None
+    end_reason: Optional[str] = None
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> DischargeSession:

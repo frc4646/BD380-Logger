@@ -18,11 +18,11 @@ class SampleBuffer:
     on demand for efficient pyqtgraph rendering.
     """
 
-    def __init__(self, max_samples: int = 3600) -> None:
+    def __init__(self, max_samples: int = 14400) -> None:
         """Initialize buffer.
 
         Args:
-            max_samples: Maximum samples to retain (default 3600 = 1 hour at 1Hz).
+            max_samples: Maximum samples to retain (default 14400 = a full 4 h run at 1 Hz).
         """
         self.max_samples = max_samples
         self._times: deque[float] = deque(maxlen=max_samples)
@@ -47,6 +47,19 @@ class SampleBuffer:
         self._capacities.append(sample.capacity_mAh / 1000.0)  # Convert mAh to Ah
         self._energies.append(sample.energy_mWh / 1000.0)  # Convert mWh to Wh
         self._powers.append(voltage_V * current_A)  # W
+
+    def load_rows(self, rows: list[dict]) -> None:
+        """Replace contents with stored discharge_data rows (used when resuming a session)."""
+        self.clear()
+        for r in rows:
+            voltage_V = r["voltage_mV"] / 1000.0
+            current_A = r["current_mA"] / 1000.0
+            self._times.append(float(r["elapsed_s"]))
+            self._voltages.append(voltage_V)
+            self._currents.append(current_A)
+            self._capacities.append(r["capacity_mAh"] / 1000.0)
+            self._energies.append(r["energy_mWh"] / 1000.0)
+            self._powers.append(voltage_V * current_A)
 
     def clear(self) -> None:
         """Clear all buffered data."""

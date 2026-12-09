@@ -284,3 +284,30 @@ class TestUtility:
         path = db.get_default_db_path()
         assert path.is_absolute()
         assert path.name == "bd380.db"
+
+
+class TestSessionHelpers:
+    def _session(self, conn, battery_id, started_at, **finish):
+        sid = db.create_discharge_session(conn, battery_id=battery_id, started_at=started_at)
+        if finish:
+            db.complete_discharge_session(conn, sid, **finish)
+        return sid
+
+    def test_previous_full_test_skips_partial_runs(self, conn):
+        bid = db.create_battery(conn, label="A")
+        full = self._session(conn, bid, "2026-01-01T00:00:00Z", end_reason="cutoff", delivered_mAh=16000)
+        legacy = self._session(conn, bid, "2026-01-02T00:00:00Z", delivered_mAh=15000)  # no end_reason
+        self._session(conn, bid, "2026-01-03T00:00:00Z", end_reason="user_stop")
+        self._session(conn, bid, "2026-01-04T00:00:00Z", end_reason="cutoff", status="aborted")
+        current = self._session(conn, bid, "2026-01-05T00:00:00Z", end_reason="cutoff")
+
+        assert db.get_previous_full_test(conn, bid, exclude_id=current).id == legacy
+        assert db.get_previous_full_test(conn, bid, before="2026-01-02T00:00:00Z").id == full
+        assert db.get_previous_full_test(conn, "nope") is None
+
+    def test_update_session_notes(self, conn):
+        sid = db.create_discharge_session(conn)
+        db.update_session_notes(conn, sid, "warm room")
+        assert db.get_discharge_session(conn, sid).notes == "warm room"
+        db.update_session_notes(conn, sid, "")
+        assert db.get_discharge_session(conn, sid).notes is None

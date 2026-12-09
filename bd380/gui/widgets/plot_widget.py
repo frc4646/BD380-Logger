@@ -5,11 +5,18 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import numpy as np
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QComboBox, QHBoxLayout, QLabel, QVBoxLayout, QWidget
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import (
+    QCheckBox, QComboBox, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget,
+)
 import pyqtgraph as pg
 
+from .. import plot_theme
+from ..config import get_setting, set_setting
+
 if TYPE_CHECKING:
+    from ...reference import ReferenceCurve
     from ..models.overlay_data import OverlaySession
     from ..models.sample_buffer import SampleBuffer
 
@@ -32,6 +39,13 @@ VIEW_MODES = [
     ("All", ["voltage", "current", "capacity", "energy", "power"]),
 ]
 
+# X axis modes: (label, data attribute, scale, axis label, unit)
+X_MODES = [
+    ("Time", "times", 1 / 60, "Time", "min"),
+    ("Capacity", "capacities", 1.0, "Capacity", "Ah"),
+    ("Energy", "energies", 1.0, "Energy", "Wh"),
+]
+
 # Overlay colors (muted versions for background display)
 OVERLAY_COLORS = [
     "#e74c3c",  # Red
@@ -44,6 +58,8 @@ OVERLAY_COLORS = [
 class PlotWidget(QWidget):
     """Real-time plot with selectable graph types."""
 
+    full_screen_toggled = Signal()  # the Full Screen button was clicked
+
     def __init__(self) -> None:
         super().__init__()
         self._plots: dict[str, pg.PlotItem] = {}
@@ -54,8 +70,14 @@ class PlotWidget(QWidget):
         self._overlay_data: list[OverlaySession] = []
         # Crosshair support
         self._crosshair_lines: dict[str, pg.InfiniteLine] = {}
-        self._value_label: pg.TextItem | None = None
+        self._markers: dict[str, pg.ScatterPlotItem] = {}
+        self._labels: dict[str, pg.TextItem] = {}
         self._current_buffer: SampleBuffer | None = None
+        self._x_mode = 0
+        # Reference ("ideal") curve for the run's test settings, drawn on the voltage plot
+        self._reference: ReferenceCurve | None = None
+        self._reference_curve: pg.PlotDataItem | None = None
+        self._show_reference = bool(get_setting("show_reference", True))
         self._setup_ui()
 
     def _setup_ui(self) -> None:
@@ -70,7 +92,27 @@ class PlotWidget(QWidget):
             self.view_combo.addItem(label)
         self.view_combo.currentIndexChanged.connect(self._on_view_changed)
         selector_row.addWidget(self.view_combo)
+        selector_row.addSpacing(16)
+        selector_row.addWidget(QLabel("X axis:"))
+        self.x_combo = QComboBox()
+        for label, _, _, axis_label, unit in X_MODES:
+            self.x_combo.addItem(f"{label} ({unit})")
+        self.x_combo.setToolTip("Plot against capacity to compare runs at different currents")
+        self.x_combo.currentIndexChanged.connect(self._on_x_mode_changed)
+        selector_row.addWidget(self.x_combo)
+        selector_row.addSpacing(16)
+        self.reference_check = QCheckBox("Reference")
+        self.reference_check.setChecked(self._show_reference)
+        self.reference_check.setToolTip(
+            "Show what a typical healthy battery does on this test (voltage plot)"
+        )
+        self.reference_check.toggled.connect(self._on_reference_toggled)
+        selector_row.addWidget(self.reference_check)
         selector_row.addStretch()
+        self.full_screen_btn = QPushButton()
+        self.full_screen_btn.clicked.connect(self.full_screen_toggled)
+        selector_row.addWidget(self.full_screen_btn)
+        self.set_full_screen(False)
         layout.addLayout(selector_row)
 
         # Configure pyqtgraph for performance
@@ -78,6 +120,7 @@ class PlotWidget(QWidget):
 
         # Create pyqtgraph widget
         self.graphics_widget = pg.GraphicsLayoutWidget()
+        plot_theme.register(self.graphics_widget)
         layout.addWidget(self.graphics_widget)
 
         # Connect mouse events for crosshair
@@ -93,6 +136,19 @@ class PlotWidget(QWidget):
             _, plot_keys = VIEW_MODES[index]
             self._active_plots = plot_keys
             self._rebuild_plots()
+
+    def _on_x_mode_changed(self, index: int) -> None:
+        if 0 <= index < len(X_MODES):
+            self._x_mode = index
+            self._rebuild_plots()
+            if self._current_buffer is not None:
+                self.update_data(self._current_buffer)
+
+    def _x(self, source) -> np.ndarray:
+        """X values for a SampleBuffer or OverlaySession in the current x mode."""
+        _, attr, scale, _, _ = X_MODES[self._x_mode]
+        values = np.asarray(getattr(source, attr), dtype=np.float64)
+        return values * scale if scale != 1.0 else values
 
     def _rebuild_plots(self) -> None:
         """Rebuild the plot layout based on active plots."""
@@ -113,7 +169,8 @@ class PlotWidget(QWidget):
 
             plot = self.graphics_widget.addPlot(row=row, col=0, title=title)
             plot.setLabel("left", y_label, units=unit)
-            plot.setLabel("bottom", "Time (s)")
+            _, _, _, x_label, x_unit = X_MODES[self._x_mode]
+            plot.setLabel("bottom", f"{x_label} ({x_unit})")
             plot.showGrid(x=True, y=True, alpha=0.3)
 
             # Disable SI prefix scaling on axes (no "ks" for kiloseconds)
@@ -140,6 +197,9 @@ class PlotWidget(QWidget):
         if self._overlay_data:
             self._add_overlay_curves()
 
+        self._reference_curve = None
+        self._draw_reference()
+
         # Add crosshair lines to each plot
         self._setup_crosshairs()
 
@@ -151,7 +211,7 @@ class PlotWidget(QWidget):
         if len(buffer) == 0:
             return
 
-        times = buffer.times
+        times = self._x(buffer)
 
         for key, curve in self._curves.items():
             config = next((c for c in PLOT_CONFIGS if c[0] == key), None)
@@ -181,6 +241,57 @@ class PlotWidget(QWidget):
         # Add new curves
         if overlays:
             self._add_overlay_curves()
+
+    def set_full_screen(self, on: bool) -> None:
+        """Label the button for the window's current mode."""
+        self.full_screen_btn.setText("Exit Full Screen" if on else "Full Screen")
+        self.full_screen_btn.setToolTip(
+            "Back to the normal layout (Esc)" if on else "Show only the graphs, full screen"
+        )
+
+    # --- reference curve ---
+
+    def set_reference(self, curve: ReferenceCurve | None) -> None:
+        """Show ``curve`` as the reference on the voltage plot (None removes it)."""
+        self._reference = curve
+        self._draw_reference()
+
+    def _on_reference_toggled(self, checked: bool) -> None:
+        self._show_reference = checked
+        set_setting("show_reference", checked)
+        self._draw_reference()
+
+    def _reference_xs(self) -> np.ndarray:
+        """The reference's x values in the current x mode (min, Ah or Wh)."""
+        ref = self._reference
+        attr = X_MODES[self._x_mode][1]
+        if attr == "times":
+            return ref.minutes()
+        if attr == "energies":
+            return ref.wh()
+        return ref.ah
+
+    def _draw_reference(self) -> None:
+        plot = self._plots.get("voltage")
+        if plot is None:
+            return
+        if self._reference_curve is not None:
+            plot.removeItem(self._reference_curve)
+            self._reference_curve = None
+        if plot.legend is not None:
+            plot.legend.clear()
+        if not self._show_reference or self._reference is None:
+            return
+        color = QColor(plot_theme.colors()[1])
+        color.setAlpha(150)
+        if plot.legend is None:
+            plot.addLegend(offset=(-10, 10))
+        self._reference_curve = plot.plot(
+            self._reference_xs(), self._reference.volts,
+            pen=pg.mkPen(color=color, width=3, style=Qt.PenStyle.DashDotLine),
+            name=self._reference.title,
+        )
+        self._reference_curve.setZValue(-10)  # behind runs
 
     def clear_overlays(self) -> None:
         """Remove all overlay curves."""
@@ -231,7 +342,7 @@ class PlotWidget(QWidget):
 
                 # Add curve behind the live curve (insert at beginning)
                 curve = self._plots[plot_key].plot(
-                    overlay.times,
+                    self._x(overlay),
                     data,
                     pen=pen,
                 )
@@ -239,148 +350,134 @@ class PlotWidget(QWidget):
 
             self._overlay_curves[overlay.session_id] = session_curves
 
-    def _setup_crosshairs(self) -> None:
-        """Add crosshair lines and value label to plots."""
-        self._crosshair_lines.clear()
+    # --- hover cursor ---
 
-        # Add vertical crosshair line to each plot
+    def _setup_crosshairs(self) -> None:
+        """A vertical cursor, a marker per curve, and a value readout for each plot."""
+        self._crosshair_lines.clear()
+        self._markers: dict[str, pg.ScatterPlotItem] = {}
+        self._labels: dict[str, pg.TextItem] = {}
         for key, plot in self._plots.items():
             vline = pg.InfiniteLine(
-                angle=90,
-                movable=False,
+                angle=90, movable=False,
                 pen=pg.mkPen("#888", width=1, style=Qt.PenStyle.DashLine),
             )
             vline.setVisible(False)
             plot.addItem(vline, ignoreBounds=True)
             self._crosshair_lines[key] = vline
 
-        # Add value label to the first plot
-        if self._plots:
-            first_key = self._active_plots[0]
-            first_plot = self._plots.get(first_key)
-            if first_plot:
-                self._value_label = pg.TextItem(
-                    anchor=(0, 1),
-                    fill=pg.mkBrush(0, 0, 0, 180),
-                )
-                self._value_label.setFont(pg.QtGui.QFont("Menlo", 9))
-                self._value_label.setVisible(False)
-                first_plot.addItem(self._value_label, ignoreBounds=True)
+            markers = pg.ScatterPlotItem(size=9, pen=pg.mkPen("w", width=1.5))
+            markers.setZValue(20)
+            plot.addItem(markers, ignoreBounds=True)
+            self._markers[key] = markers
+
+            label = pg.TextItem(anchor=(0, 1), fill=pg.mkBrush(0, 0, 0, 190))
+            label.setFont(pg.QtGui.QFont("Menlo", 9))
+            label.setZValue(30)
+            label.setVisible(False)
+            plot.addItem(label, ignoreBounds=True)
+            self._labels[key] = label
+
+    def _series(self) -> list[tuple[str, str, object, np.ndarray, bool]]:
+        """Every curve on the plots: (name, color, source, xs, is_reference)."""
+        series = []
+        buffer = self._current_buffer
+        if buffer is not None and len(buffer) > 0:
+            series.append(("This run", "#2ecc71", buffer, self._x(buffer), False))
+        for overlay in self._overlay_data:
+            if len(overlay.times):
+                series.append((overlay.label, overlay.color, overlay, self._x(overlay), False))
+        if self._show_reference and self._reference is not None and "voltage" in self._plots:
+            series.append(("Reference", plot_theme.colors()[1].name(), self._reference,
+                           self._reference_xs(), True))
+        return series
+
+    @staticmethod
+    def _nearest(xs: np.ndarray, x: float) -> int | None:
+        """Index of the sample nearest ``x``, or None when ``x`` is outside the curve."""
+        if len(xs) == 0 or x < xs[0] or x > xs[-1]:
+            return None
+        i = int(np.searchsorted(xs, x))
+        if i >= len(xs):
+            return len(xs) - 1
+        if i > 0 and x - xs[i - 1] < xs[i] - x:
+            return i - 1
+        return i
 
     def _on_mouse_moved(self, pos) -> None:
-        """Handle mouse movement for crosshair and tooltip."""
-        if not self._plots or self._current_buffer is None:
+        """Move the cursor to the mouse and mark every curve along it."""
+        hovered = next(
+            (key for key, plot in self._plots.items() if plot.sceneBoundingRect().contains(pos)),
+            None,
+        )
+        if hovered is None:
+            self._hide_crosshair()
             return
+        mouse = self._plots[hovered].vb.mapSceneToView(pos)
+        x = mouse.x()
+        for vline in self._crosshair_lines.values():
+            vline.setPos(x)
+            vline.setVisible(True)
 
-        if len(self._current_buffer) == 0:
-            return
-
-        # Check if mouse is in any plot
-        for key, plot in self._plots.items():
-            if plot.sceneBoundingRect().contains(pos):
-                mouse_point = plot.vb.mapSceneToView(pos)
-                x = mouse_point.x()
-
-                # Show crosshair lines in all plots at same x position
-                for vline in self._crosshair_lines.values():
-                    vline.setPos(x)
-                    vline.setVisible(True)
-
-                # Build tooltip with values at this x position
-                self._update_value_label(x, mouse_point.y())
-                return
-
-        # Mouse not in any plot - hide crosshair
-        self._hide_crosshair()
-
-    def _update_value_label(self, x: float, y: float) -> None:
-        """Update the value label with data at the given x position."""
-        if self._value_label is None or self._current_buffer is None:
-            return
-
-        times = self._current_buffer.times
-        if len(times) == 0:
-            return
-
-        # Find nearest time index
-        idx = int(np.abs(times - x).argmin())
-
-        lines = [f"Time: {times[idx]:.1f} s"]
-
-        # Get values for each active plot
-        for key in self._active_plots:
-            config = next((c for c in PLOT_CONFIGS if c[0] == key), None)
-            if not config:
+        _, _, _, x_label, x_unit = X_MODES[self._x_mode]
+        lines = [f"<b>{x_label}: {x:.2f} {x_unit}</b>"]
+        spots: dict[str, list[dict]] = {key: [] for key in self._plots}
+        ref_v = None
+        rows = []
+        for name, color, source, xs, is_reference in self._series():
+            idx = self._nearest(xs, x)
+            if idx is None:
                 continue
-
-            _, title, _, unit, color, attr = config
-            data = getattr(self._current_buffer, attr, None)
-            if data is not None and len(data) > idx:
-                value = data[idx]
-                lines.append(f"<span style='color:{color}'>{title}: {value:.3f} {unit}</span>")
-
-        # Add overlay values if present
-        for overlay in self._overlay_data:
-            if len(overlay.times) == 0:
-                continue
-
-            # Skip if x is outside this overlay's time range
-            t_min, t_max = overlay.times.min(), overlay.times.max()
-            if x < t_min or x > t_max:
-                continue
-
-            # Find nearest index in overlay data
-            overlay_idx = int(np.abs(overlay.times - x).argmin())
-
-            overlay_lines = []
+            values = []
             for key in self._active_plots:
-                attr_map = {
-                    "voltage": ("voltages", "V"),
-                    "current": ("currents", "A"),
-                    "capacity": ("capacities", "Ah"),
-                    "energy": ("energies", "Wh"),
-                    "power": ("powers", "W"),
-                }
-                if key not in attr_map:
+                config = next((c for c in PLOT_CONFIGS if c[0] == key), None)
+                if config is None or key not in self._plots:
                     continue
+                _, title, _, unit, _, attr = config
+                if is_reference:
+                    if key != "voltage":
+                        continue
+                    data = source.volts
+                else:
+                    data = getattr(source, attr, None)
+                if data is None or len(data) <= idx:
+                    continue
+                value = float(data[idx])
+                spots[key].append({"pos": (float(xs[idx]), value), "brush": pg.mkBrush(color)})
+                if key == "voltage" and is_reference:
+                    ref_v = value
+                values.append((key, value, unit))
+            if values:
+                rows.append((name, color, values))
 
-                attr, unit = attr_map[key]
-                data = getattr(overlay, attr, None)
-                if data is not None and len(data) > overlay_idx:
-                    value = data[overlay_idx]
-                    overlay_lines.append(f"{value:.3f}")
+        for name, color, values in rows:
+            parts = []
+            for key, value, unit in values:
+                text = f"{value:.3f} {unit}" if unit in ("V", "A") else f"{value:.2f} {unit}"
+                if key == "voltage" and ref_v is not None and name != "Reference":
+                    text += f" ({value - ref_v:+.2f} vs ref)"
+                parts.append(text)
+            lines.append(f"<span style='color:{color}'>{name}: {' · '.join(parts)}</span>")
 
-            if overlay_lines:
-                lines.append(
-                    f"<span style='color:{overlay.color}'>{overlay.label}: {', '.join(overlay_lines)}</span>"
-                )
+        for key, markers in self._markers.items():
+            markers.setData(spots[key])
+            markers.setVisible(bool(spots[key]))
 
-        self._value_label.setHtml("<br>".join(lines))
-
-        # Adjust anchor based on position to prevent running offscreen
-        first_key = self._active_plots[0] if self._active_plots else None
-        if first_key and first_key in self._plots:
-            view_range = self._plots[first_key].viewRange()
-            x_range = view_range[0]
-            y_range = view_range[1]
-            x_mid = (x_range[0] + x_range[1]) / 2
-            y_mid = (y_range[0] + y_range[1]) / 2
-
-            # Anchor: (0,0)=top-left, (1,1)=bottom-right
-            anchor_x = 1 if x > x_mid else 0  # Right side: anchor right
-            anchor_y = 0 if y > y_mid else 1  # Top half: anchor top
-            self._value_label.setAnchor((anchor_x, anchor_y))
-
-        self._value_label.setPos(x, y)
-        self._value_label.setVisible(True)
+        for key, label in self._labels.items():
+            label.setVisible(key == hovered)
+        label = self._labels[hovered]
+        plot_theme.style_readout(label)
+        label.setHtml("<br>".join(lines))
+        plot_theme.place_readout(label, self._plots[hovered], x, mouse.y())
 
     def _on_mouse_leave(self, event) -> None:
-        """Hide crosshair when mouse leaves the widget."""
+        """Hide the cursor when the mouse leaves the widget."""
         self._hide_crosshair()
 
     def _hide_crosshair(self) -> None:
-        """Hide crosshair lines and value label."""
         for vline in self._crosshair_lines.values():
             vline.setVisible(False)
-        if self._value_label:
-            self._value_label.setVisible(False)
+        for markers in getattr(self, "_markers", {}).values():
+            markers.setVisible(False)
+        for label in getattr(self, "_labels", {}).values():
+            label.setVisible(False)

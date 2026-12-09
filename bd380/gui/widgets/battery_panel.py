@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import sqlite3
+
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
@@ -19,8 +22,10 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from bd380 import db
+from bd380 import db, health
 from bd380.models import Battery
+
+from ..formatting import RATING_COLORS, local_datetime, sag_text
 
 
 class BatteryDialog(QDialog):
@@ -98,191 +103,187 @@ class BatteryDialog(QDialog):
         }
 
 
+UNASSIGNED = "__unassigned__"
+
+
+def _dot_icon(color: str) -> QIcon:
+    pix = QPixmap(12, 12)
+    pix.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setBrush(QColor(color))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.drawEllipse(1, 1, 10, 10)
+    p.end()
+    return QIcon(pix)
+
+
 class BatteryPanel(QGroupBox):
-    """Panel for selecting a battery to associate with recording."""
+    """Battery picker with a health badge per battery.
 
-    battery_changed = Signal(object)  # Emits Battery or None
+    The first entry, "Unassigned runs", stands for sessions recorded without a
+    battery; selecting it (or nothing) means ``selected_battery`` is None.
+    """
 
-    def __init__(self) -> None:
+    battery_changed = Signal(object)  # Battery or None
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
         super().__init__("Battery")
+        self._conn = conn
         self._batteries: list[Battery] = []
         self._setup_ui()
-        self._load_batteries()
-        self._update_warning_style()
+        self.refresh()
 
     def _setup_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(4, 4, 4, 4)
 
-        # Battery list (scrollable)
         self.battery_list = QListWidget()
-        self.battery_list.setMinimumWidth(150)
+        self.battery_list.setMinimumHeight(90)
+        self.battery_list.setMaximumHeight(150)
         self.battery_list.currentItemChanged.connect(self._on_battery_selected)
+        self.battery_list.itemDoubleClicked.connect(lambda _item: self._edit_battery())
         layout.addWidget(self.battery_list)
 
-        # Button row
         btn_row = QHBoxLayout()
-        self.add_btn = QPushButton("+")
-        self.add_btn.setFixedWidth(30)
-        self.add_btn.setToolTip("Add new battery")
+        self.add_btn = QPushButton("Add…")
+        self.add_btn.setToolTip("Add a battery")
         self.add_btn.clicked.connect(self._add_battery)
-
-        self.edit_btn = QPushButton("✎")
-        self.edit_btn.setFixedWidth(30)
-        self.edit_btn.setToolTip("Edit selected battery")
+        self.edit_btn = QPushButton("Edit…")
+        self.edit_btn.setToolTip("Edit the selected battery (or double-click it)")
         self.edit_btn.clicked.connect(self._edit_battery)
         self.edit_btn.setEnabled(False)
-
-        self.refresh_btn = QPushButton("↻")
-        self.refresh_btn.setFixedWidth(30)
-        self.refresh_btn.setToolTip("Refresh battery list")
-        self.refresh_btn.clicked.connect(self._load_batteries)
-
         btn_row.addWidget(self.add_btn)
         btn_row.addWidget(self.edit_btn)
-        btn_row.addWidget(self.refresh_btn)
         btn_row.addStretch()
-
         layout.addLayout(btn_row)
 
-    def _load_batteries(self) -> None:
-        """Load batteries from database into list."""
-        current_id = self.selected_battery_id
+    def refresh(self) -> None:
+        """Reload batteries and their health badges, keeping the selection."""
+        current_id = self._current_data()
+        self.battery_list.blockSignals(True)
         self.battery_list.clear()
 
         try:
-            with db.connect() as conn:
-                self._batteries = db.list_batteries(conn)
+            rows = health.all_battery_health(self._conn)
         except Exception:
-            self._batteries = []
+            rows = []
+        self._batteries = [h.battery for h in rows]
 
-        for bat in self._batteries:
-            display = bat.label
-            if bat.nominal_Ah:
-                display += f" ({bat.nominal_Ah:.0f}Ah)"
-            item = QListWidgetItem(display)
+        unassigned = QListWidgetItem("Unassigned runs")
+        unassigned.setData(Qt.ItemDataRole.UserRole, UNASSIGNED)
+        unassigned.setForeground(QColor(RATING_COLORS["untested"]))
+        unassigned.setToolTip("Runs recorded without a battery. Right-click one to assign it.")
+        self.battery_list.addItem(unassigned)
+
+        for h in rows:
+            bat = h.battery
+            rating, reasons = h.assess()
+            badge = health.RATING_LABELS[rating]
+            if h.pct_of_reference is not None:
+                badge = f"{h.pct_of_reference:.0f}% · {badge}"
+            elif h.latest_Ah is not None:
+                badge = f"{h.latest_Ah:.1f} Ah · {badge}"
+            if h.warnings:
+                badge += " ⚠"
+            item = QListWidgetItem(_dot_icon(RATING_COLORS[rating]), f"{bat.label}    {badge}")
             item.setData(Qt.ItemDataRole.UserRole, bat.id)
+            tip = [f"{bat.label}: {health.RATING_LABELS[rating]}"]
+            if bat.nominal_Ah:
+                tip.append(f"Nominal: {bat.nominal_Ah:g} Ah")
+            tip.append(f"Full tests: {len(h.tests)}")
+            if h.latest_Ah is not None:
+                tip.append(f"Latest: {h.latest_Ah:.2f} Ah ({local_datetime(h.last_tested, '%Y-%m-%d')})")
+            if h.sag_V is not None:
+                tip.append(f"Voltage vs reference: {sag_text(h.sag_V)} below")
+            tip += [f"• {r}" for r in reasons]
+            item.setToolTip("\n".join(tip))
             self.battery_list.addItem(item)
 
-        # Restore previous selection if possible
-        if current_id:
-            for i in range(self.battery_list.count()):
-                item = self.battery_list.item(i)
-                if item.data(Qt.ItemDataRole.UserRole) == current_id:
-                    self.battery_list.setCurrentItem(item)
-                    break
+        # Restore the selection quietly; only announce it if it actually changed.
+        self._select_data(current_id or UNASSIGNED)
+        self.battery_list.blockSignals(False)
+        if self._current_data() != current_id:
+            self._on_battery_selected(self.battery_list.currentItem(), None)
+        else:
+            self._update_title()
 
-    def _on_battery_selected(self, current: QListWidgetItem | None, previous: QListWidgetItem | None) -> None:
-        """Handle battery selection change."""
+    def _current_data(self) -> str | None:
+        item = self.battery_list.currentItem()
+        return item.data(Qt.ItemDataRole.UserRole) if item else None
+
+    def _select_data(self, data: str) -> None:
+        for i in range(self.battery_list.count()):
+            item = self.battery_list.item(i)
+            if item.data(Qt.ItemDataRole.UserRole) == data:
+                self.battery_list.setCurrentItem(item)
+                return
+        self.battery_list.setCurrentRow(0)
+
+    def select_battery(self, battery_id: str | None) -> None:
+        self._select_data(battery_id or UNASSIGNED)
+
+    def _update_title(self) -> None:
         battery = self.selected_battery
         self.edit_btn.setEnabled(battery is not None)
-        self._update_warning_style()
-        self.battery_changed.emit(battery)
+        self.setTitle(f"Battery: {battery.label}" if battery else "Battery")
 
-    def _update_warning_style(self) -> None:
-        """Update panel styling based on selection state."""
-        if self.selected_battery is None:
-            # Warning style when no battery selected
-            self.setStyleSheet("""
-                QGroupBox {
-                    border: 2px solid #e74c3c;
-                    border-radius: 4px;
-                    margin-top: 8px;
-                    font-weight: bold;
-                }
-                QGroupBox::title {
-                    subcontrol-origin: margin;
-                    left: 8px;
-                    padding: 0 4px;
-                    color: #e74c3c;
-                }
-            """)
-            self.setTitle("⚠ Battery (none selected)")
-        else:
-            # Normal style when battery is selected
-            self.setStyleSheet("")
-            self.setTitle(f"Battery: {self.selected_battery.label}")
+    def _on_battery_selected(self, current: QListWidgetItem | None, previous) -> None:
+        self._update_title()
+        self.battery_changed.emit(self.selected_battery)
 
     def _add_battery(self) -> None:
-        """Show dialog to add a new battery."""
         dialog = BatteryDialog(self)
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            data = dialog.get_battery_data()
-            if not data["label"]:
-                QMessageBox.warning(self, "Error", "Battery label is required.")
-                return
-
-            try:
-                with db.connect() as conn:
-                    # Check for duplicate
-                    existing = db.get_battery_by_label(conn, data["label"])
-                    if existing:
-                        QMessageBox.warning(
-                            self, "Error", f"Battery '{data['label']}' already exists."
-                        )
-                        return
-
-                    battery_id = db.create_battery(conn, **data)
-                    conn.commit()
-
-                # Reload and select the new battery
-                self._load_batteries()
-                for i in range(self.battery_list.count()):
-                    item = self.battery_list.item(i)
-                    if item.data(Qt.ItemDataRole.UserRole) == battery_id:
-                        self.battery_list.setCurrentItem(item)
-                        break
-
-            except Exception as e:
-                QMessageBox.warning(self, "Error", f"Failed to add battery: {e}")
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        data = dialog.get_battery_data()
+        if not data["label"]:
+            QMessageBox.warning(self, "Add Battery", "A label is required.")
+            return
+        if db.get_battery_by_label(self._conn, data["label"]):
+            QMessageBox.warning(self, "Add Battery", f"Battery '{data['label']}' already exists.")
+            return
+        try:
+            battery_id = db.create_battery(self._conn, **data)
+            self._conn.commit()
+        except Exception as e:
+            QMessageBox.warning(self, "Add Battery", f"Failed to add battery: {e}")
+            return
+        self.refresh()
+        self.select_battery(battery_id)
 
     def _edit_battery(self) -> None:
-        """Show dialog to edit the selected battery."""
         battery = self.selected_battery
         if not battery:
             return
-
         dialog = BatteryDialog(self, battery=battery)
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            data = dialog.get_battery_data()
-            if not data["label"]:
-                QMessageBox.warning(self, "Error", "Battery label is required.")
-                return
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        data = dialog.get_battery_data()
+        if not data["label"]:
+            QMessageBox.warning(self, "Edit Battery", "A label is required.")
+            return
+        if data["label"] != battery.label and db.get_battery_by_label(self._conn, data["label"]):
+            QMessageBox.warning(self, "Edit Battery", f"Battery '{data['label']}' already exists.")
+            return
+        try:
+            db.update_battery(self._conn, battery.id, **data)
+            self._conn.commit()
+        except Exception as e:
+            QMessageBox.warning(self, "Edit Battery", f"Failed to update battery: {e}")
+            return
+        self.refresh()
+        self.battery_changed.emit(self.selected_battery)
 
-            try:
-                with db.connect() as conn:
-                    # Check for duplicate label (excluding current battery)
-                    if data["label"] != battery.label:
-                        existing = db.get_battery_by_label(conn, data["label"])
-                        if existing:
-                            QMessageBox.warning(
-                                self, "Error", f"Battery '{data['label']}' already exists."
-                            )
-                            return
-
-                    db.update_battery(conn, battery.id, **data)
-                    conn.commit()
-
-                # Reload to reflect changes
-                self._load_batteries()
-
-            except Exception as e:
-                QMessageBox.warning(self, "Error", f"Failed to update battery: {e}")
+    @property
+    def batteries(self) -> list[Battery]:
+        return list(self._batteries)
 
     @property
     def selected_battery_id(self) -> str | None:
-        """Get the ID of the currently selected battery."""
-        item = self.battery_list.currentItem()
-        if item:
-            return item.data(Qt.ItemDataRole.UserRole)
-        return None
+        data = self._current_data()
+        return None if data in (None, UNASSIGNED) else data
 
     @property
     def selected_battery(self) -> Battery | None:
-        """Get the currently selected battery."""
         battery_id = self.selected_battery_id
-        if battery_id:
-            for bat in self._batteries:
-                if bat.id == battery_id:
-                    return bat
-        return None
+        return next((b for b in self._batteries if b.id == battery_id), None)

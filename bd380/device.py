@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
+from typing import Any
 
 from .protocol import (
     Frame,
@@ -38,16 +39,18 @@ class BD380:
                 print(sample)
     """
 
-    def __init__(self, address: str):
+    def __init__(self, address: str, transport_factory: Callable[[str], Any] | None = None):
         self.address = address
-        self._transport: Transport | None = None
+        self._transport_factory = transport_factory or Transport
+        self._transport: Any = None
         self._response_queue: asyncio.Queue[bytes] = asyncio.Queue()
         self._t0: float = 0.0
         self._poll_task: asyncio.Task | None = None
 
     async def __aenter__(self) -> "BD380":
-        self._transport = Transport(self.address)
-        await self._transport.__aenter__()
+        transport = self._transport_factory(self.address)
+        await transport.__aenter__()
+        self._transport = transport
         self._t0 = time.monotonic()
         await self._transport.subscribe(self._on_notify)
         return self

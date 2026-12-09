@@ -95,45 +95,82 @@ def utcnow_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def init_schema(conn: sqlite3.Connection) -> None:
-    """Create tables if they don't exist (idempotent)."""
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
+def _add_column(conn: sqlite3.Connection, table: str, column: str, decl: str) -> None:
+    if column not in _table_columns(conn, table):
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+
+
+def _migration_1_baseline(conn: sqlite3.Connection) -> None:
+    """Original schema. Databases created before versioning may lack ``battery.year``."""
     conn.executescript(_SCHEMA)
-    _migrate_schema(conn)
+    _add_column(conn, "battery", "year", "INTEGER")
 
 
-def _migrate_schema(conn: sqlite3.Connection) -> None:
-    """Apply any necessary schema migrations."""
-    # Check if 'year' column exists in battery table
-    cursor = conn.execute("PRAGMA table_info(battery)")
-    columns = {row[1] for row in cursor.fetchall()}
+def _migration_2_session_metadata(conn: sqlite3.Connection) -> None:
+    """End reason + timeout on sessions; wall time, state, probe temp on samples."""
+    _add_column(conn, "discharge_session", "timeout_s", "INTEGER")
+    _add_column(conn, "discharge_session", "end_reason", "TEXT")
+    _add_column(conn, "discharge_data", "wall_time", "TEXT")
+    _add_column(conn, "discharge_data", "state", "INTEGER")
+    _add_column(conn, "discharge_data", "temp_ext_C", "INTEGER")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_discharge_session_status ON discharge_session(status)"
+    )
 
-    if "year" not in columns:
-        conn.execute("ALTER TABLE battery ADD COLUMN year INTEGER")
+
+# Ordered list of migrations. A database at user_version N has had the first N applied.
+# Append only — never edit or reorder an entry once it has shipped.
+MIGRATIONS = [
+    _migration_1_baseline,
+    _migration_2_session_metadata,
+]
+SCHEMA_VERSION = len(MIGRATIONS)
+
+
+def schema_version(conn: sqlite3.Connection) -> int:
+    return conn.execute("PRAGMA user_version").fetchone()[0]
+
+
+def init_schema(conn: sqlite3.Connection) -> None:
+    """Bring the database up to the current schema version (idempotent)."""
+    version = schema_version(conn)
+    if version > SCHEMA_VERSION:
+        raise RuntimeError(
+            f"Database schema v{version} is newer than this app supports (v{SCHEMA_VERSION}). "
+            "Upgrade bd380."
+        )
+    for number, migration in enumerate(MIGRATIONS[version:], start=version + 1):
+        migration(conn)
+        conn.execute(f"PRAGMA user_version = {number}")
+        conn.commit()
+
+
+def open_db(path: Path | str | None = None) -> sqlite3.Connection:
+    """Open a long-lived connection (caller closes it).
+
+    Creates parent directories and migrates the schema. Uses WAL mode so the
+    GUI and CLI can share the database.
+    """
+    db_path = Path(path) if path else get_default_db_path()
+    if str(db_path) != ":memory:":
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path), timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    init_schema(conn)
+    return conn
 
 
 @contextmanager
 def connect(path: Path | str | None = None) -> Iterator[sqlite3.Connection]:
-    """Context manager for database connections.
-
-    Creates parent directories and initializes schema if needed.
-    Uses WAL mode for better concurrency.
-
-    Args:
-        path: Database path, or None for default location.
-
-    Yields:
-        sqlite3.Connection with row_factory=sqlite3.Row
-    """
-    db_path = Path(path) if path else get_default_db_path()
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-
-    conn = sqlite3.connect(str(db_path), timeout=30.0)
-    conn.row_factory = sqlite3.Row
-
+    """Context manager around ``open_db`` for short-lived use."""
+    conn = open_db(path)
     try:
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA foreign_keys=ON")
-        init_schema(conn)
         yield conn
     finally:
         conn.close()
@@ -216,6 +253,9 @@ def resolve_battery(conn: sqlite3.Connection, id_or_label: str) -> Battery | Non
     return get_battery_by_label(conn, id_or_label)
 
 
+_BATTERY_ORDER_COLUMNS = {"label", "created_at", "updated_at", "manufacturer", "model", "year"}
+
+
 def list_batteries(
     conn: sqlite3.Connection,
     *,
@@ -223,6 +263,8 @@ def list_batteries(
     order_by: str = "label",
 ) -> list[Battery]:
     """List all batteries, optionally including retired ones."""
+    if order_by not in _BATTERY_ORDER_COLUMNS:
+        raise ValueError(f"Cannot order batteries by {order_by!r}")
     if include_retired:
         query = f"SELECT * FROM battery ORDER BY {order_by} COLLATE NOCASE"
     else:
@@ -269,7 +311,9 @@ def create_discharge_session(
     device_address: str | None = None,
     cutoff_V: float | None = None,
     current_A: float | None = None,
+    timeout_s: int | None = None,
     log_path: str | None = None,
+    started_at: str | None = None,
 ) -> str:
     """Insert a new discharge session, return its ULID."""
     session_id = str(ULID())
@@ -277,10 +321,12 @@ def create_discharge_session(
     conn.execute(
         """
         INSERT INTO discharge_session
-            (id, battery_id, device_address, started_at, status, cutoff_V, current_A, log_path, created_at, updated_at)
-        VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)
+            (id, battery_id, device_address, started_at, status, cutoff_V, current_A, timeout_s,
+             log_path, created_at, updated_at)
+        VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?)
         """,
-        (session_id, battery_id, device_address, now, cutoff_V, current_A, log_path, now, now),
+        (session_id, battery_id, device_address, started_at or now, cutoff_V, current_A,
+         timeout_s, log_path, now, now),
     )
     return session_id
 
@@ -302,17 +348,20 @@ def complete_discharge_session(
     duration_s: int | None = None,
     sample_count: int | None = None,
     status: str = "completed",
+    end_reason: str | None = None,
+    ended_at: str | None = None,
 ) -> bool:
-    """Mark a session as completed with final values."""
+    """Mark a session as finished with final values."""
     now = utcnow_iso()
     cursor = conn.execute(
         """
         UPDATE discharge_session
-        SET ended_at = ?, status = ?, delivered_mAh = ?, delivered_mWh = ?,
+        SET ended_at = ?, status = ?, end_reason = ?, delivered_mAh = ?, delivered_mWh = ?,
             final_mOhm = ?, final_voltage_mV = ?, duration_s = ?, sample_count = ?, updated_at = ?
         WHERE id = ?
         """,
-        (now, status, delivered_mAh, delivered_mWh, final_mOhm, final_voltage_mV, duration_s, sample_count, now, session_id),
+        (ended_at or now, status, end_reason, delivered_mAh, delivered_mWh, final_mOhm,
+         final_voltage_mV, duration_s, sample_count, now, session_id),
     )
     return cursor.rowcount > 0
 
@@ -325,9 +374,11 @@ def list_sessions_for_battery(
 ) -> list[DischargeSession]:
     """List discharge sessions for a battery, newest first."""
     query = "SELECT * FROM discharge_session WHERE battery_id = ? ORDER BY started_at DESC"
+    params: tuple = (battery_id,)
     if limit:
-        query += f" LIMIT {limit}"
-    rows = conn.execute(query, (battery_id,)).fetchall()
+        query += " LIMIT ?"
+        params += (int(limit),)
+    rows = conn.execute(query, params).fetchall()
     return [DischargeSession.from_row(row) for row in rows]
 
 
@@ -354,9 +405,11 @@ def list_all_sessions(
         query = "SELECT * FROM discharge_session ORDER BY started_at DESC"
     else:
         query = "SELECT * FROM discharge_session WHERE battery_id IS NOT NULL ORDER BY started_at DESC"
+    params: tuple = ()
     if limit:
-        query += f" LIMIT {limit}"
-    rows = conn.execute(query).fetchall()
+        query += " LIMIT ?"
+        params = (int(limit),)
+    rows = conn.execute(query, params).fetchall()
     return [DischargeSession.from_row(row) for row in rows]
 
 
@@ -384,6 +437,11 @@ def update_session_battery(
 
 # --- Discharge data operations ---
 
+_DATA_COLUMNS = (
+    "elapsed_s", "voltage_mV", "current_mA", "capacity_mAh", "energy_mWh",
+    "temp_C", "resistance_mOhm", "wall_time", "state", "temp_ext_C",
+)
+
 
 def insert_discharge_data(
     conn: sqlite3.Connection,
@@ -395,34 +453,37 @@ def insert_discharge_data(
     energy_mWh: int,
     temp_C: int | None = None,
     resistance_mOhm: int | None = None,
+    wall_time: str | None = None,
+    state: int | None = None,
+    temp_ext_C: int | None = None,
 ) -> None:
     """Insert a single discharge data point."""
-    conn.execute(
-        """
-        INSERT INTO discharge_data
-            (session_id, elapsed_s, voltage_mV, current_mA, capacity_mAh, energy_mWh, temp_C, resistance_mOhm)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (session_id, elapsed_s, voltage_mV, current_mA, capacity_mAh, energy_mWh, temp_C, resistance_mOhm),
+    insert_discharge_data_batch(
+        conn,
+        session_id,
+        [(elapsed_s, voltage_mV, current_mA, capacity_mAh, energy_mWh, temp_C,
+          resistance_mOhm, wall_time, state, temp_ext_C)],
     )
 
 
 def insert_discharge_data_batch(
     conn: sqlite3.Connection,
     session_id: str,
-    data: list[tuple[float, int, int, int, int, int | None, int | None]],
+    data: list[tuple],
 ) -> None:
     """Insert multiple discharge data points efficiently.
 
-    Each tuple: (elapsed_s, voltage_mV, current_mA, capacity_mAh, energy_mWh, temp_C, resistance_mOhm)
+    Each tuple: (elapsed_s, voltage_mV, current_mA, capacity_mAh, energy_mWh, temp_C,
+    resistance_mOhm[, wall_time, state, temp_ext_C]). Trailing fields may be omitted.
     """
+    n = len(_DATA_COLUMNS)
+    rows = [(session_id, *row, *([None] * (n - len(row)))) for row in data]
     conn.executemany(
-        """
-        INSERT INTO discharge_data
-            (session_id, elapsed_s, voltage_mV, current_mA, capacity_mAh, energy_mWh, temp_C, resistance_mOhm)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        f"""
+        INSERT INTO discharge_data (session_id, {", ".join(_DATA_COLUMNS)})
+        VALUES ({", ".join("?" * (n + 1))})
         """,
-        [(session_id, *row) for row in data],
+        rows,
     )
 
 
@@ -432,26 +493,30 @@ def get_discharge_data(
 ) -> list[dict]:
     """Get all discharge data points for a session, ordered by time."""
     rows = conn.execute(
-        """
-        SELECT elapsed_s, voltage_mV, current_mA, capacity_mAh, energy_mWh, temp_C, resistance_mOhm
+        f"""
+        SELECT {", ".join(_DATA_COLUMNS)}
         FROM discharge_data
         WHERE session_id = ?
-        ORDER BY elapsed_s
+        ORDER BY elapsed_s, id
         """,
         (session_id,),
     ).fetchall()
-    return [
-        {
-            "elapsed_s": row[0],
-            "voltage_mV": row[1],
-            "current_mA": row[2],
-            "capacity_mAh": row[3],
-            "energy_mWh": row[4],
-            "temp_C": row[5],
-            "resistance_mOhm": row[6],
-        }
-        for row in rows
-    ]
+    return [dict(zip(_DATA_COLUMNS, row)) for row in rows]
+
+
+def get_last_discharge_data(conn: sqlite3.Connection, session_id: str) -> dict | None:
+    """Get the most recent data point for a session."""
+    row = conn.execute(
+        f"""
+        SELECT {", ".join(_DATA_COLUMNS)}
+        FROM discharge_data
+        WHERE session_id = ?
+        ORDER BY id DESC
+        LIMIT 1
+        """,
+        (session_id,),
+    ).fetchone()
+    return dict(zip(_DATA_COLUMNS, row)) if row else None
 
 
 def get_discharge_data_count(conn: sqlite3.Connection, session_id: str) -> int:
@@ -461,3 +526,181 @@ def get_discharge_data_count(conn: sqlite3.Connection, session_id: str) -> int:
         (session_id,),
     ).fetchone()
     return row[0] if row else 0
+
+
+# --- Recovery ---
+
+
+def _parse_iso(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def finalize_from_data(
+    conn: sqlite3.Connection,
+    session_id: str,
+    *,
+    status: str,
+    end_reason: str,
+) -> bool:
+    """Close a session using its stored samples for the final values."""
+    last = get_last_discharge_data(conn, session_id)
+    count = get_discharge_data_count(conn, session_id)
+    return complete_discharge_session(
+        conn,
+        session_id,
+        delivered_mAh=last["capacity_mAh"] if last else None,
+        delivered_mWh=last["energy_mWh"] if last else None,
+        final_mOhm=last["resistance_mOhm"] if last else None,
+        final_voltage_mV=last["voltage_mV"] if last else None,
+        duration_s=int(last["elapsed_s"]) if last else None,
+        sample_count=count,
+        status=status,
+        end_reason=end_reason,
+        ended_at=(last or {}).get("wall_time"),
+    )
+
+
+def recover_orphaned_sessions(
+    conn: sqlite3.Connection,
+    *,
+    stale_after_s: float = 120.0,
+    now: datetime | None = None,
+) -> list[str]:
+    """Close sessions left 'active' by a crash or power loss.
+
+    A session counts as orphaned when nothing has been written to it for
+    ``stale_after_s`` seconds, so a recording that is still running in another
+    process (e.g. the CLI) is left alone. Returns the IDs that were closed.
+    """
+    now = now or datetime.now(timezone.utc)
+    recovered = []
+    rows = conn.execute(
+        "SELECT id, started_at FROM discharge_session WHERE status = 'active'"
+    ).fetchall()
+    for row in rows:
+        last = get_last_discharge_data(conn, row["id"])
+        last_seen = _parse_iso((last or {}).get("wall_time")) or _parse_iso(row["started_at"])
+        if last_seen is not None and (now - last_seen).total_seconds() < stale_after_s:
+            continue
+        finalize_from_data(conn, row["id"], status="interrupted", end_reason="interrupted")
+        recovered.append(row["id"])
+    conn.commit()
+    return recovered
+
+
+def find_resumable_session(
+    conn: sqlite3.Connection,
+    device_address: str | None,
+    elapsed_s: float,
+    *,
+    now: datetime | None = None,
+    slack_s: float = 120.0,
+) -> DischargeSession | None:
+    """Find an unfinished session that the device is still running.
+
+    Used when the device reports it is mid-discharge but we have no session
+    open (app restart, reconnect after a long drop). A session matches if it
+    is for the same device, did not complete normally, and its last sample is
+    consistent with the device's timer having kept running since then.
+    """
+    if not device_address:
+        return None
+    now = now or datetime.now(timezone.utc)
+    row = conn.execute(
+        "SELECT * FROM discharge_session WHERE device_address = ? ORDER BY started_at DESC LIMIT 1",
+        (device_address,),
+    ).fetchone()
+    if row is None or row["status"] not in ("active", "aborted", "interrupted"):
+        return None
+    last = get_last_discharge_data(conn, row["id"])
+    last_wall = _parse_iso((last or {}).get("wall_time"))
+    if last is None or last_wall is None:
+        return None
+    # The device timer keeps running while we're away, so for the same discharge
+    # the elapsed time must have advanced by the same amount as the wall clock.
+    gap_elapsed = elapsed_s - last["elapsed_s"]
+    gap_wall = (now - last_wall).total_seconds()
+    if gap_elapsed < 0 or abs(gap_elapsed - gap_wall) > slack_s:
+        return None
+    return DischargeSession.from_row(row)
+
+
+def reopen_session(conn: sqlite3.Connection, session_id: str) -> None:
+    """Mark a previously closed session active again (resume)."""
+    conn.execute(
+        """
+        UPDATE discharge_session
+        SET status = 'active', end_reason = NULL, ended_at = NULL, updated_at = ?
+        WHERE id = ?
+        """,
+        (utcnow_iso(), session_id),
+    )
+
+
+def update_session_notes(conn: sqlite3.Connection, session_id: str, notes: str | None) -> bool:
+    """Set a session's free-text notes."""
+    cursor = conn.execute(
+        "UPDATE discharge_session SET notes = ?, updated_at = ? WHERE id = ?",
+        (notes or None, utcnow_iso(), session_id),
+    )
+    return cursor.rowcount > 0
+
+
+# A run that went all the way to cutoff, so its capacity is meaningful.
+# Sessions recorded before end reasons existed count if they completed.
+_FULL_TEST_WHERE = "status = 'completed' AND (end_reason = 'cutoff' OR end_reason IS NULL)"
+
+
+def get_previous_full_test(
+    conn: sqlite3.Connection,
+    battery_id: str,
+    *,
+    before: str | None = None,
+    exclude_id: str | None = None,
+) -> DischargeSession | None:
+    """Most recent session for a battery that ran to cutoff.
+
+    Sessions from before end reasons were recorded count if they completed.
+    """
+    query = f"SELECT * FROM discharge_session WHERE battery_id = ? AND {_FULL_TEST_WHERE}"
+    params: list = [battery_id]
+    if before:
+        query += " AND started_at < ?"
+        params.append(before)
+    if exclude_id:
+        query += " AND id != ?"
+        params.append(exclude_id)
+    query += " ORDER BY started_at DESC LIMIT 1"
+    row = conn.execute(query, params).fetchone()
+    return DischargeSession.from_row(row) if row else None
+
+
+def list_full_tests(conn: sqlite3.Connection, battery_id: str) -> list[DischargeSession]:
+    """All sessions for a battery that ran to cutoff, oldest first."""
+    rows = conn.execute(
+        f"""
+        SELECT * FROM discharge_session
+        WHERE battery_id = ? AND {_FULL_TEST_WHERE} AND delivered_mAh IS NOT NULL
+        ORDER BY started_at
+        """,
+        (battery_id,),
+    ).fetchall()
+    return [DischargeSession.from_row(row) for row in rows]
+
+
+def list_unassigned_sessions(
+    conn: sqlite3.Connection, *, limit: int | None = None
+) -> list[DischargeSession]:
+    """Sessions not linked to any battery, newest first."""
+    query = "SELECT * FROM discharge_session WHERE battery_id IS NULL ORDER BY started_at DESC"
+    params: tuple = ()
+    if limit:
+        query += " LIMIT ?"
+        params = (int(limit),)
+    return [DischargeSession.from_row(row) for row in conn.execute(query, params).fetchall()]

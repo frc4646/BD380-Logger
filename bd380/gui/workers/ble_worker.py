@@ -27,12 +27,14 @@ class BLEWorker(QObject):
     connecting = Signal()
     connected = Signal()
     disconnected = Signal()
+    connect_failed = Signal()  # A connect/reconnect attempt failed
     connection_lost = Signal()  # Unexpected disconnection (can reconnect)
     sample_received = Signal(object)  # Sample
     error = Signal(str)
 
-    def __init__(self) -> None:
+    def __init__(self, sim: bool = False) -> None:
         super().__init__()
+        self._sim = sim
         self._device: BD380 | None = None
         self._poll_task: asyncio.Task | None = None
         self._last_address: str | None = None
@@ -50,7 +52,12 @@ class BLEWorker(QObject):
         """
         self.scan_started.emit()
         try:
-            devices = await scan(timeout=timeout)
+            if self._sim:
+                from bd380 import sim
+
+                devices = await sim.scan(timeout=timeout)
+            else:
+                devices = await scan(timeout=timeout)
             self.scan_complete.emit(devices)
             return devices
         except Exception as e:
@@ -70,7 +77,12 @@ class BLEWorker(QObject):
         """
         self.connecting.emit()
         try:
-            self._device = BD380(address)
+            if self._sim:
+                from bd380 import sim
+
+                self._device = BD380(address, transport_factory=sim.transport_factory)
+            else:
+                self._device = BD380(address)
             await self._device.__aenter__()
             await self._device.init()
             self._last_address = address
@@ -80,7 +92,8 @@ class BLEWorker(QObject):
         except Exception as e:
             self._device = None
             self.error.emit(f"Connection failed: {e}")
-            self.disconnected.emit()
+            # Not `disconnected`: a failed (re)connect attempt must not end a recording.
+            self.connect_failed.emit()
             return False
 
     async def reconnect(self) -> bool:

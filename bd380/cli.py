@@ -10,7 +10,7 @@ import typer
 
 from .device import BD380
 from .power import no_sleep
-from .recorder import Recorder
+from .session import APP_CLOSED
 from .transport import SERVICE_UUID, scan
 
 app = typer.Typer(add_completion=False, help="Data logger for the SkyRC BD380.")
@@ -52,112 +52,158 @@ def scan_cmd(
     asyncio.run(_run())
 
 
+MAX_TIMEOUT_S = 14400  # 4 h — the longest run we support
+
+
+def _open_device(address: str | None, sim: bool, sim_speed: float = 60.0) -> BD380:
+    """Build a BD380 for a real address, or the simulator."""
+    if sim:
+        from . import sim as simulator
+
+        simulator.configure(simulator.SimConfig(speed=sim_speed))
+        return BD380(simulator.SIM_ADDRESS, transport_factory=simulator.transport_factory)
+    if not address:
+        typer.echo("Error: --address is required (or use --sim).", err=True)
+        raise typer.Exit(2)
+    return BD380(address)
+
+
+def _fmt_duration(seconds: int) -> str:
+    if seconds >= 3600:
+        return f"{seconds // 3600}h{(seconds % 3600) // 60:02d}m"
+    return f"{seconds // 60}m" if seconds >= 60 else f"{seconds}s"
+
+
+def _fmt_clock(seconds: int) -> str:
+    return f"{seconds // 3600}:{(seconds % 3600) // 60:02d}:{seconds % 60:02d}"
+
+
 @app.command("log")
 def log_cmd(
-    address: str = typer.Option(..., "--address", "-a", help="BLE address/UUID."),
-    out: Path = typer.Option(Path("session.jsonl"), "--out", "-o", help="Output path."),
+    address: str = typer.Option(None, "--address", "-a", help="BLE address/UUID."),
     interval: float = typer.Option(1.0, "--interval", "-i", help="Poll interval in seconds."),
     current: float = typer.Option(None, "--current", "-c", help="Start discharge at this current (A)."),
     cutoff: float = typer.Option(10.5, "--cutoff", help="Cutoff voltage (V)."),
-    timeout: int = typer.Option(14400, "--timeout", "-t", help="Discharge timeout in seconds (default 14400 = 4h)."),
+    timeout: int = typer.Option(
+        MAX_TIMEOUT_S, "--timeout", "-t", min=60, max=MAX_TIMEOUT_S,
+        help="Discharge timeout in seconds (max 14400 = 4h).",
+    ),
     battery: str = typer.Option(None, "--battery", "-b", help="Battery ID or label to associate."),
-    no_db: bool = typer.Option(False, "--no-db", help="Disable database recording."),
+    raw: Path = typer.Option(None, "--raw", help="Also write every raw sample to this JSONL file."),
+    no_db: bool = typer.Option(False, "--no-db", help="Don't save to the database."),
+    sim: bool = typer.Option(False, "--sim", help="Use the simulated BD380 instead of BLE."),
+    sim_speed: float = typer.Option(60.0, "--sim-speed", help="Simulator time multiplier."),
 ) -> None:
-    """Connect to a BD380 and record samples until Ctrl-C.
+    """Connect to a BD380 and record discharge sessions until Ctrl-C.
 
-    If --current is specified, starts a discharge automatically.
-    Otherwise just monitors (you can start manually on the device or use 'bd380 start').
-
-    If --battery is specified, resolves the ID/label and associates
-    the session with that battery in the database.
+    If --current is given, starts a discharge. Otherwise it just monitors: start
+    the discharge on the device (or with 'bd380 start') and it is picked up.
+    Sessions are saved to the database as they happen.
     """
-    # Resolve battery if specified
+    from . import db
+    from .recorder import RawLog
+    from .session import END_REASON_LABELS, SessionEnded, SessionRecorder, SessionStarted
+
+    dev_factory = lambda: _open_device(address, sim, sim_speed)  # noqa: E731
+    device_address = dev_factory().address
+
+    conn = db.open_db(":memory:" if no_db else None)
+    recovered = db.recover_orphaned_sessions(conn)
+    if recovered:
+        typer.echo(f"Closed {len(recovered)} unfinished session(s) from a previous run.")
+
     battery_id: str | None = None
     if battery is not None:
-        from . import db
+        bat = db.resolve_battery(conn, battery)
+        if bat is None:
+            typer.echo(f"Error: Battery '{battery}' not found.", err=True)
+            typer.echo("Hint: Use 'bd380 battery list' to see available batteries.", err=True)
+            typer.echo("Hint: Use 'bd380 battery add --label <name>' to create one.", err=True)
+            raise typer.Exit(1)
+        battery_id = bat.id
+        typer.echo(f"Recording for battery: {bat.label} ({bat.id[:8]}...)")
 
-        with db.connect() as conn:
-            bat = db.resolve_battery(conn, battery)
-            if bat is None:
-                typer.echo(f"Error: Battery '{battery}' not found.", err=True)
-                typer.echo("Hint: Use 'bd380 battery list' to see available batteries.", err=True)
-                typer.echo("Hint: Use 'bd380 battery add --label <name>' to create one.", err=True)
-                raise typer.Exit(1)
-            battery_id = bat.id
-            typer.echo(f"Recording for battery: {bat.label} ({bat.id[:8]}...)")
+    recorder = SessionRecorder(
+        conn,
+        device_address=device_address,
+        battery_id=battery_id,
+        timeout_s=timeout,
+        raw_log=RawLog(raw) if raw else None,
+    )
+    if raw:
+        typer.echo(f"Raw samples -> {raw}")
+
+    def _report(event) -> None:
+        if isinstance(event, SessionStarted):
+            verb = "Resumed" if event.resumed else "Started"
+            typer.echo(f"\n{verb} session {event.session_id[:8]}...")
+        elif isinstance(event, SessionEnded):
+            s = event.session
+            reason = END_REASON_LABELS.get(s.end_reason or "", s.end_reason)
+            ah = (s.delivered_mAh or 0) / 1000
+            typer.echo(
+                f"\nSession {s.id[:8]}... ended: {reason}. "
+                f"{ah:.3f} Ah, {_fmt_duration(s.duration_s or 0)}, {s.final_mOhm or '-'} mΩ"
+            )
 
     async def _run() -> None:
-        count = 0
         consecutive_errors = 0
         max_errors = 5
         reconnect_delay = 2.0
         started_discharge = False
 
-        async with Recorder(
-            out,
-            battery_id=battery_id,
-            device_address=address,
-            cutoff_V=cutoff,
-            current_A=current,
-            db_path=False if no_db else None,
-        ) as rec:
-            typer.echo(f"Recording to {rec.jsonl_path} (+ {rec.csv_path.name}). Ctrl-C to stop.\n")
+        while True:  # Reconnection loop
+            try:
+                typer.echo(f"Connecting to {device_address}...")
+                async with dev_factory() as dev:
+                    typer.echo("Initializing device...")
+                    await dev.init()
+                    consecutive_errors = 0
 
-            while True:  # Reconnection loop
-                try:
-                    typer.echo(f"Connecting to {address}...")
-                    async with BD380(address) as dev:
-                        typer.echo("Initializing device...")
-                        await dev.init()
-                        consecutive_errors = 0
+                    if current is not None and not started_discharge:
+                        typer.echo(
+                            f"Starting discharge: {current}A, cutoff {cutoff}V, "
+                            f"timeout {_fmt_duration(timeout)}..."
+                        )
+                        recorder.request_start()
+                        if await dev.start_discharge(current_A=current, cutoff_V=cutoff, timeout_s=timeout):
+                            typer.echo("Discharge started.")
+                        else:
+                            typer.echo("Warning: No ack from device, discharge may not have started.")
+                        started_discharge = True
 
-                        # Start discharge only on first connection if requested
-                        if current is not None and not started_discharge:
-                            timeout_str = f"{timeout//3600}h{(timeout%3600)//60}m" if timeout >= 3600 else f"{timeout}s"
-                            typer.echo(f"Starting discharge: {current}A, cutoff {cutoff}V, timeout {timeout_str}...")
-                            if await dev.start_discharge(current_A=current, cutoff_V=cutoff, timeout_s=timeout):
-                                typer.echo("Discharge started.")
-                                started_discharge = True
-                            else:
-                                typer.echo("Warning: No ack from device, discharge may not have started.")
+                    try:
+                        async for sample in dev.poll_stream(interval=interval):
+                            _report(recorder.on_sample(sample))
+                            consecutive_errors = 0
+                            state_str = "DISCH" if sample.state == 1 else "IDLE "
+                            typer.echo(
+                                f"\r[{_fmt_clock(sample.elapsed_s)}] {state_str} "
+                                f"V={sample.voltage_mV/1000:.3f}V "
+                                f"I={sample.current_mA:4d}mA "
+                                f"cap={sample.capacity_mAh:5d}mAh "
+                                f"T={sample.temp_C}°C   ",
+                                nl=False,
+                            )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:
+                        consecutive_errors += 1
+                        typer.echo(f"\nPoll error: {e}")
 
-                        # Poll loop
-                        try:
-                            async for sample in dev.poll_stream(interval=interval):
-                                rec.write(sample)
-                                count += 1
-                                consecutive_errors = 0
-                                # Print live status
-                                state_str = "DISCH" if sample.state == 1 else "IDLE "
-                                typer.echo(
-                                    f"\r[{sample.t:6.1f}s] {state_str} "
-                                    f"V={sample.voltage_mV/1000:.3f}V "
-                                    f"I={sample.current_mA:4d}mA "
-                                    f"cap={sample.capacity_mAh:5d}mAh "
-                                    f"T={sample.temp_C}°C",
-                                    nl=False,
-                                )
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception as e:
-                            consecutive_errors += 1
-                            typer.echo(f"\nPoll error: {e}")
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                consecutive_errors += 1
+                typer.echo(f"\nConnection error: {e}")
 
-                except asyncio.CancelledError:
-                    break
-                except Exception as e:
-                    consecutive_errors += 1
-                    typer.echo(f"\nConnection error: {e}")
+            recorder.on_link_lost()
+            if consecutive_errors >= max_errors:
+                typer.echo(f"\nToo many errors ({max_errors}), giving up.")
+                break
 
-                # Check if we should try to reconnect
-                if consecutive_errors >= max_errors:
-                    typer.echo(f"\nToo many errors ({max_errors}), giving up.")
-                    break
-
-                typer.echo(f"\nReconnecting in {reconnect_delay}s... (attempt {consecutive_errors}/{max_errors})")
-                await asyncio.sleep(reconnect_delay)
-
-            typer.echo(f"\n\nWrote {count} samples.")
+            typer.echo(f"\nReconnecting in {reconnect_delay}s... (attempt {consecutive_errors}/{max_errors})")
+            await asyncio.sleep(reconnect_delay)
 
     with no_sleep() as sleep_prevented:
         if sleep_prevented:
@@ -166,24 +212,29 @@ def log_cmd(
             asyncio.run(_run())
         except KeyboardInterrupt:
             typer.echo("\nStopped.")
+        finally:
+            _report(recorder.close(abort_reason=APP_CLOSED))
+            conn.close()
 
 
 @app.command("start")
 def start_cmd(
-    address: str = typer.Option(..., "--address", "-a", help="BLE address/UUID."),
+    address: str = typer.Option(None, "--address", "-a", help="BLE address/UUID."),
     current: float = typer.Option(1.5, "--current", "-c", help="Discharge current (A)."),
     cutoff: float = typer.Option(10.5, "--cutoff", help="Cutoff voltage (V)."),
-    timeout: int = typer.Option(14400, "--timeout", "-t", help="Discharge timeout in seconds (default 14400 = 4h)."),
+    timeout: int = typer.Option(
+        MAX_TIMEOUT_S, "--timeout", "-t", min=60, max=MAX_TIMEOUT_S,
+        help="Discharge timeout in seconds (max 14400 = 4h).",
+    ),
 ) -> None:
     """Start a discharge on the BD380."""
 
     async def _run() -> None:
         typer.echo(f"Connecting to {address}...")
-        async with BD380(address) as dev:
+        async with _open_device(address, sim=False) as dev:
             typer.echo("Initializing device...")
             await dev.init()
-            timeout_str = f"{timeout//3600}h{(timeout%3600)//60}m" if timeout >= 3600 else f"{timeout}s"
-            typer.echo(f"Starting discharge: {current}A, cutoff {cutoff}V, timeout {timeout_str}...")
+            typer.echo(f"Starting discharge: {current}A, cutoff {cutoff}V, timeout {_fmt_duration(timeout)}...")
             if await dev.start_discharge(current_A=current, cutoff_V=cutoff, timeout_s=timeout):
                 typer.echo("Discharge started successfully.")
             else:
@@ -195,13 +246,13 @@ def start_cmd(
 
 @app.command("stop")
 def stop_cmd(
-    address: str = typer.Option(..., "--address", "-a", help="BLE address/UUID."),
+    address: str = typer.Option(None, "--address", "-a", help="BLE address/UUID."),
 ) -> None:
     """Stop the current discharge on the BD380."""
 
     async def _run() -> None:
         typer.echo(f"Connecting to {address}...")
-        async with BD380(address) as dev:
+        async with _open_device(address, sim=False) as dev:
             typer.echo("Sending stop command...")
             if await dev.stop_discharge():
                 typer.echo("Discharge stopped.")
@@ -331,7 +382,82 @@ def battery_show(
             mah = str(sess.delivered_mAh) if sess.delivered_mAh else "-"
             mwh = str(sess.delivered_mWh) if sess.delivered_mWh else "-"
             mohm = str(sess.final_mOhm) if sess.final_mOhm else "-"
-            typer.echo(f"{date:<12} {dur:<10} {mah:<6} {mwh:<6} {mohm:<6} {sess.status}")
+            reason = sess.end_reason or sess.status
+            typer.echo(f"{date:<12} {dur:<10} {mah:<6} {mwh:<6} {mohm:<6} {reason}")
+
+
+def _pct(value: float | None, signed: bool = False) -> str:
+    if value is None:
+        return "-"
+    if signed:
+        return "0%" if round(value) == 0 else f"{value:+.0f}%"
+    return f"{value:.0f}%"
+
+
+@battery_app.command("health")
+def battery_health_cmd(
+    id_or_label: str | None = typer.Argument(None, help="Battery ID or label (omit for all)."),
+    all_batteries: bool = typer.Option(False, "--all", "-a", help="Include retired batteries."),
+) -> None:
+    """Capacity and resistance trends from full discharge tests."""
+    from . import db, health
+
+    with db.connect() as conn:
+        if id_or_label is None:
+            rows = health.all_battery_health(conn, include_retired=all_batteries)
+            if not rows:
+                typer.echo("No batteries found. Use 'bd380 battery add' to create one.")
+                return
+            typer.echo(
+                f"{'Label':<12} {'Rating':<9} {'vs Ref':>6} {'Std Ah':>6} {'Sag mV':>6} "
+                f"{'Tests':>5} {'Latest Ah':>9} {'Change':>7} {'mOhm':>5} {'dR':>5}  Last test"
+            )
+            typer.echo("-" * 96)
+            for h in rows:
+                rating = health.RATING_LABELS[h.rating] + ("!" if h.warnings else "")
+                std = f"{h.standard_Ah:.1f}" if h.standard_Ah is not None else "-"
+                sag = f"{round(h.sag_V * 1000):+d}" if h.sag_V is not None else "-"
+                latest = f"{h.latest_Ah:.2f}" if h.latest_Ah is not None else "-"
+                typer.echo(
+                    f"{h.battery.label[:12]:<12} {rating:<9} {_pct(h.pct_of_reference):>6} "
+                    f"{std:>6} {sag:>6} {len(h.tests):>5} {latest:>9} "
+                    f"{_pct(h.change_pct, True):>7} {h.latest_mOhm or '-':>5} "
+                    f"{_pct(h.r_change_pct, True):>5}  {(h.last_tested or '-')[:10]}"
+                )
+            standard = rows[0].refs.standard if rows[0].refs else None
+            if standard is not None:
+                typer.echo(f"\n{standard.title}")
+            typer.echo(
+                f"\nvs Ref = latest full test vs the reference curve for its settings; Std Ah = "
+                f"the same on the standard test.\nMatch from {health.MATCH_PCT:.0f}%, practice "
+                f"from {health.RETIRE_PCT:.0f}%, retire below; sag over "
+                f"{health.SAG_LIMIT_V * 1000:.0f} mV = practice only. ! = see warnings."
+            )
+            return
+
+        bat = db.resolve_battery(conn, id_or_label)
+        if bat is None:
+            typer.echo(f"Error: Battery '{id_or_label}' not found.", err=True)
+            raise typer.Exit(1)
+        h = health.battery_health(conn, bat)
+        rating, reasons = h.assess()
+        nominal = f" ({bat.nominal_Ah:g} Ah nominal)" if bat.nominal_Ah else ""
+        typer.echo(f"Battery: {bat.label}{nominal}")
+        typer.echo(f"Rating: {health.RATING_LABELS[rating]}")
+        for reason in reasons:
+            typer.echo(f"  - {reason}")
+        if not h.tests:
+            return
+        typer.echo(f"\nFull tests ({len(h.tests)}):")
+        typer.echo(f"{'Date':<12} {'Current':>7} {'Ah':>7} {'vs Ref':>6} {'mOhm':>5} {'Duration':>9}")
+        typer.echo("-" * 51)
+        for t in h.tests:
+            current = f"{t.current_A:g} A" if t.current_A else "-"
+            typer.echo(
+                f"{t.started_at[:10]:<12} {current:>7} "
+                f"{t.delivered_mAh / 1000:>7.2f} {_pct(h.pct_for(t)):>6} "
+                f"{t.final_mOhm or '-':>5} {_fmt_duration(t.duration_s or 0):>9}"
+            )
 
 
 @battery_app.command("edit")
@@ -446,7 +572,8 @@ def session_list(
                 battery_label = batteries[sess.battery_id].label
             mah = str(sess.delivered_mAh) if sess.delivered_mAh else "-"
             dur = f"{sess.duration_s // 60}m" if sess.duration_s else "-"
-            typer.echo(f"{sess_id:<10} {date:<12} {battery_label:<12} {mah:<6} {dur:<10} {sess.status}")
+            reason = sess.end_reason or sess.status
+            typer.echo(f"{sess_id:<10} {date:<12} {battery_label:<12} {mah:<6} {dur:<10} {reason}")
 
 
 @session_app.command("show")
@@ -475,8 +602,12 @@ def session_show(
             typer.echo(f"Error: Session '{session_id}' not found.", err=True)
             raise typer.Exit(1)
 
+        from .session import END_REASON_LABELS
+
         typer.echo(f"Session: {sess.id}")
         typer.echo(f"Status: {sess.status}")
+        if sess.end_reason:
+            typer.echo(f"End reason: {END_REASON_LABELS.get(sess.end_reason, sess.end_reason)}")
         typer.echo(f"Started: {sess.started_at}")
         if sess.ended_at:
             typer.echo(f"Ended: {sess.ended_at}")
