@@ -366,6 +366,9 @@ def battery_show(
             typer.echo(f"Retired: {bat.retired_on}")
         if bat.notes:
             typer.echo(f"Notes: {bat.notes}")
+        beaks = db.list_beak_readings(conn, bat.id)
+        if beaks:
+            typer.echo(f"Latest Beak: {_beak_line(beaks[0])} ({_local_time(beaks[0].taken_at)})")
 
         # Discharge history
         sessions = db.list_sessions_for_battery(conn, bat.id, limit=limit)
@@ -384,6 +387,76 @@ def battery_show(
             mohm = str(sess.final_mOhm) if sess.final_mOhm else "-"
             reason = sess.end_reason or sess.status
             typer.echo(f"{date:<12} {dur:<10} {mah:<6} {mwh:<6} {mohm:<6} {reason}")
+
+
+def _local_time(iso: str | None) -> str:
+    from datetime import datetime
+
+    if not iso:
+        return "-"
+    return datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d %H:%M")
+
+
+def _beak_line(r) -> str:
+    parts = [r.status] if r.status else []
+    if r.resistance_mOhm is not None:
+        parts.append(f"{r.resistance_mOhm:g} mOhm")
+    if r.voltage_V is not None:
+        parts.append(f"{r.voltage_V:.2f} V")
+    if r.soc_pct is not None:
+        parts.append(f"{r.soc_pct:g}% charge")
+    return ", ".join(parts) or "(no values)"
+
+
+def _parse_when(at: str | None):
+    """Local 'YYYY-MM-DD HH:MM' (or HH:MM for today) → naive local datetime; None = now."""
+    from datetime import datetime
+
+    if at is None:
+        return None
+    try:
+        if len(at) <= 5:
+            t = datetime.strptime(at, "%H:%M")
+            when = datetime.now().replace(hour=t.hour, minute=t.minute, second=0, microsecond=0)
+        else:
+            when = datetime.fromisoformat(at)
+    except ValueError:
+        typer.echo(f"Error: can't read time '{at}'. Use 'YYYY-MM-DD HH:MM' or 'HH:MM'.", err=True)
+        raise typer.Exit(1)
+    now = datetime.now(when.tzinfo) if when.tzinfo else datetime.now()
+    if (when - now).total_seconds() > 60:
+        typer.echo(f"Error: {at} is in the future.", err=True)
+        raise typer.Exit(1)
+    return when
+
+
+@battery_app.command("beak")
+def battery_beak(
+    id_or_label: str = typer.Argument(..., help="Battery ID or label."),
+    rint: float = typer.Option(None, "--rint", "-r", help="Rint in ohms, as the Beak shows it (0.016)."),
+    volts: float = typer.Option(None, "--v0", "-v", help="V0: voltage at 0 A, V."),
+    soc: float = typer.Option(None, "--charge", "-c", help="Charge, % (over 100 off the charger)."),
+    status: str = typer.Option(None, "--status", "-s", help="Beak status word, e.g. Good."),
+    at: str = typer.Option(None, "--at", help="When, local time (default now)."),
+    notes: str = typer.Option(None, "--notes", "-n", help="Optional note."),
+) -> None:
+    """Record a Battery Beak reading. Give any of the values."""
+    from . import db
+
+    if all(v is None for v in (rint, volts, soc)) and not (status or notes):
+        typer.echo("Error: give at least one of --status, --rint, --v0, --charge, --notes.", err=True)
+        raise typer.Exit(1)
+    when = _parse_when(at)
+    with db.connect() as conn:
+        bat = db.resolve_battery(conn, id_or_label)
+        if bat is None:
+            typer.echo(f"Error: Battery '{id_or_label}' not found.", err=True)
+            raise typer.Exit(1)
+        rid = db.add_beak_reading(conn, bat.id, taken_at=when, voltage_V=volts, resistance_mOhm=None if rint is None else round(rint * 1000, 3),
+                            soc_pct=soc, status=status, notes=notes)
+        conn.commit()
+        reading = next(r for r in db.list_beak_readings(conn, bat.id) if r.id == rid)
+    typer.echo(f"{bat.label}: {_beak_line(reading)}")
 
 
 def _pct(value: float | None, signed: bool = False) -> str:
@@ -449,12 +522,17 @@ def battery_health_cmd(
         if not h.tests:
             return
         typer.echo(f"\nFull tests ({len(h.tests)}):")
-        typer.echo(f"{'Date':<12} {'Current':>7} {'Ah':>7} {'vs Ref':>6} {'mOhm':>5} {'Duration':>9}")
-        typer.echo("-" * 51)
+        typer.echo(
+            f"{'Date':<12} {'Current':>7} {'Start V':>8} {'Ah':>7} {'vs Ref':>6} {'mOhm':>5} "
+            f"{'Duration':>9}"
+        )
+        typer.echo("-" * 60)
         for t in h.tests:
             current = f"{t.current_A:g} A" if t.current_A else "-"
+            start_v = h.start_V.get(t.id)
+            start = "-" if start_v is None else f"{start_v:.2f}" + ("!" if not h.started_full(t) else "")
             typer.echo(
-                f"{t.started_at[:10]:<12} {current:>7} "
+                f"{t.started_at[:10]:<12} {current:>7} {start:>8} "
                 f"{t.delivered_mAh / 1000:>7.2f} {_pct(h.pct_for(t)):>6} "
                 f"{t.final_mOhm or '-':>5} {_fmt_duration(t.duration_s or 0):>9}"
             )

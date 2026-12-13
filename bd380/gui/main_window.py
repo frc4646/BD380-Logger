@@ -209,6 +209,8 @@ class MainWindow(QMainWindow):
         battery.addAction("Add Battery…", self.battery_panel._add_battery)
         self.edit_battery_action = battery.addAction("Edit Battery…", self.battery_panel._edit_battery)
         battery.addSeparator()
+        self.beak_action = battery.addAction("Beak Reading…", self.battery_panel.record_beak)
+        battery.addSeparator()
         health = battery.addAction("Battery Health…", self._show_health)
         health.setShortcut(QKeySequence("Ctrl+Shift+H"))  # ⌘H is Hide on macOS
 
@@ -252,6 +254,7 @@ class MainWindow(QMainWindow):
         self.control_panel.settings_changed.connect(self._refresh_reference)
 
         self.battery_panel.battery_changed.connect(self._on_battery_changed)
+        self.battery_panel.log_changed.connect(self._on_battery_log_changed)
 
         self.history_panel.overlay_changed.connect(self._on_overlay_changed)
         self.history_panel.details_requested.connect(self._show_details)
@@ -494,6 +497,7 @@ class MainWindow(QMainWindow):
                 self.conn, self.battery_panel.selected_battery_id, self
             )
             self._health_dialog.details_requested.connect(self._show_details)
+            self._health_dialog.log_changed.connect(self.battery_panel.refresh)
             self._health_dialog.destroyed.connect(lambda: setattr(self, "_health_dialog", None))
             self._health_dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         else:
@@ -738,10 +742,16 @@ class MainWindow(QMainWindow):
     def _on_device_state_changed(self, state) -> None:
         self.control_panel.set_device_state(state)
 
+    def _on_battery_log_changed(self, message: str) -> None:
+        """A Beak reading was recorded from the battery panel."""
+        self._event(message, "success")
+        self._refresh_health_dialog()
+
     def _on_battery_changed(self, battery) -> None:
         # Show the battery's latest run on the plot, unless a run is being recorded.
         self.history_panel.set_battery(battery, show_latest=not self.recorder.active)
-        self.edit_battery_action.setEnabled(battery is not None)
+        for action in (self.edit_battery_action, self.beak_action):
+            action.setEnabled(battery is not None)
         set_setting("last_battery_id", battery.id if battery else None)
         self._sync_next_run_battery()
 

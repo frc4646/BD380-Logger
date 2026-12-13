@@ -17,8 +17,11 @@ standard test.
   battery is practice-only however much it delivers: that sag is what browns
   a robot out in a match.
 * **Warnings** don't change the rating but say to look closer: internal
-  resistance well up since the first test, or a big drop since the previous
-  test at the same settings (often a charging or temperature problem — retest).
+  resistance well up since the first test, a big drop since the previous
+  test at the same settings (often a charging or temperature problem — retest),
+  or a latest test that started below ``FULL_START_V`` at rest, i.e. the
+  battery probably wasn't fully charged. Charging isn't logged; a run's
+  resting start voltage stands in for it.
 
 Thresholds are module constants so they're easy to tune. On our fleet's
 April 2026 tests (10 A), healthy batteries were 100–110% of the reference with
@@ -61,6 +64,9 @@ SAG_LIMIT_V = 0.10  # voltage more than this below the reference (at 15 A) → p
 R_RISE_WARN_PCT = 50.0  # internal resistance up this much since the first test → warning
 DROP_WARN_PCT = 10.0  # capacity down this much since the previous comparable test → warning
 # (run-to-run scatter is about ±5%, so smaller drops are noise)
+FULL_START_V = 12.8  # resting voltage below this at the start of a run → may not have been full
+# (straight off the charger our batteries start at 13.15–13.39 V, surface charge included;
+# a fully charged 12 V SLA rests at about 12.8 V or more)
 
 
 def rating_for_pct(pct: float) -> str:
@@ -85,6 +91,7 @@ class BatteryHealth:
     battery: Battery
     tests: list[DischargeSession] = field(default_factory=list)  # full tests, oldest first
     refs: References | None = None
+    start_V: dict[str, float] = field(default_factory=dict)  # session id → resting start voltage
 
     @property
     def latest(self) -> DischargeSession | None:
@@ -178,6 +185,11 @@ class BatteryHealth:
             return None
         return (latest - base) / base * 100
 
+    def started_full(self, test: DischargeSession) -> bool | None:
+        """Did the run start from a full charge? None when there's no resting reading."""
+        v = self.start_V.get(test.id)
+        return None if v is None else v >= FULL_START_V
+
     @property
     def last_tested(self) -> str | None:
         return self.latest.started_at if self.latest else None
@@ -193,6 +205,11 @@ class BatteryHealth:
         if change is not None and -change >= DROP_WARN_PCT:
             out.append(f"Capacity down {-change:.0f}% since the previous test — "
                        "check it was fully charged and retest")
+        latest = self.latest
+        if latest is not None and self.started_full(latest) is False:
+            out.append(f"Latest test started at {self.start_V[latest.id]:.2f} V at rest "
+                       f"(full is {FULL_START_V:.1f} V or more), so it probably wasn't fully "
+                       "charged — charge it and retest")
         return out
 
     def assess(self) -> tuple[str, list[str]]:
@@ -235,14 +252,16 @@ def all_battery_health(
 ) -> list[BatteryHealth]:
     """Health of every battery, rated against the reference curves."""
     refs = refs or References(conn)
-    return [
-        BatteryHealth(b, db.list_full_tests(conn, b.id), refs)
-        for b in db.list_batteries(conn, include_retired=include_retired)
-    ]
+    tests = [(b, db.list_full_tests(conn, b.id))
+             for b in db.list_batteries(conn, include_retired=include_retired)]
+    start_V = db.start_voltages(conn, [t.id for _, ts in tests for t in ts])
+    return [BatteryHealth(b, ts, refs, start_V) for b, ts in tests]
 
 
 def battery_health(
     conn: sqlite3.Connection, battery: Battery, refs: References | None = None
 ) -> BatteryHealth:
     """Health of one battery, rated against the reference curves."""
-    return BatteryHealth(battery, db.list_full_tests(conn, battery.id), refs or References(conn))
+    tests = db.list_full_tests(conn, battery.id)
+    start_V = db.start_voltages(conn, [t.id for t in tests])
+    return BatteryHealth(battery, tests, refs or References(conn), start_V)

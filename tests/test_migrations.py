@@ -84,3 +84,21 @@ def test_list_batteries_rejects_unknown_order(tmp_path):
     with db.connect(tmp_path / "x.db") as conn:
         with pytest.raises(ValueError):
             db.list_batteries(conn, order_by="label; DROP TABLE battery")
+
+
+def test_v2_db_gains_beak_table(tmp_path):
+    """A database from before Beak readings moves to v3 with its runs intact."""
+    path = tmp_path / "v2.db"
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    for migration in db.MIGRATIONS[:2]:
+        migration(conn)
+    conn.execute("PRAGMA user_version = 2")
+    conn.execute("INSERT INTO battery (id, label, created_at, updated_at) VALUES ('B1', 'Blue', 't', 't')")
+    conn.commit()
+    conn.close()
+
+    with db.connect(path) as conn:
+        assert db.schema_version(conn) == db.SCHEMA_VERSION
+        db.add_beak_reading(conn, "B1", resistance_mOhm=12.5)
+        assert db.list_beak_readings(conn, "B1")[0].resistance_mOhm == 12.5

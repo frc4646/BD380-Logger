@@ -12,7 +12,7 @@ from typing import Iterator
 
 from ulid import ULID
 
-from .models import Battery, DischargeSession
+from .models import Battery, BeakReading, DischargeSession
 
 # Schema DDL
 _SCHEMA = """
@@ -122,11 +122,34 @@ def _migration_2_session_metadata(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_3_beak_readings(conn: sqlite3.Connection) -> None:
+    """Optional Battery Beak readings."""
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS beak_reading (
+            id               TEXT PRIMARY KEY,
+            battery_id       TEXT NOT NULL,
+            taken_at         TEXT NOT NULL,
+            voltage_V        REAL,
+            resistance_mOhm  REAL,
+            soc_pct          REAL,
+            status           TEXT,
+            notes            TEXT,
+            created_at       TEXT NOT NULL,
+            FOREIGN KEY (battery_id) REFERENCES battery(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_beak_reading_battery
+            ON beak_reading(battery_id, taken_at);
+        """
+    )
+
+
 # Ordered list of migrations. A database at user_version N has had the first N applied.
 # Append only — never edit or reorder an entry once it has shipped.
 MIGRATIONS = [
     _migration_1_baseline,
     _migration_2_session_metadata,
+    _migration_3_beak_readings,
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 
@@ -694,6 +717,35 @@ def list_full_tests(conn: sqlite3.Connection, battery_id: str) -> list[Discharge
     return [DischargeSession.from_row(row) for row in rows]
 
 
+def start_voltages(
+    conn: sqlite3.Connection, session_ids: list[str], *, max_current_mA: int = 500
+) -> dict[str, float]:
+    """Session id → voltage (V) of its first sample, taken before the load came on.
+
+    The BD380 usually logs one sample at 0 s with almost no current flowing: the
+    battery's resting voltage. When that sample was missed the run is left out.
+    """
+    if not session_ids:
+        return {}
+    out: dict[str, float] = {}
+    for start in range(0, len(session_ids), 500):
+        chunk = session_ids[start:start + 500]
+        rows = conn.execute(
+            f"""
+            SELECT d.session_id, d.voltage_mV, d.current_mA
+            FROM discharge_data d
+            JOIN (SELECT session_id, MIN(elapsed_s) AS t FROM discharge_data
+                  WHERE session_id IN ({",".join("?" * len(chunk))}) GROUP BY session_id) f
+              ON f.session_id = d.session_id AND f.t = d.elapsed_s
+            """,
+            chunk,
+        ).fetchall()
+        for r in rows:
+            if r["current_mA"] < max_current_mA and r["session_id"] not in out:
+                out[r["session_id"]] = r["voltage_mV"] / 1000
+    return out
+
+
 def list_unassigned_sessions(
     conn: sqlite3.Connection, *, limit: int | None = None
 ) -> list[DischargeSession]:
@@ -704,3 +756,93 @@ def list_unassigned_sessions(
         query += " LIMIT ?"
         params = (int(limit),)
     return [DischargeSession.from_row(row) for row in conn.execute(query, params).fetchall()]
+
+
+# --- Battery Beak readings ---
+
+
+def to_utc_iso(value: datetime | str | None) -> str:
+    """Normalise a time to the stored UTC ISO form; None means now.
+
+    Naive datetimes are taken as local time (what someone types in).
+    """
+    if value is None:
+        return utcnow_iso()
+    if isinstance(value, str):
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    else:
+        parsed = value
+    if parsed.tzinfo is None:
+        parsed = parsed.astimezone()  # local
+    return parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def add_beak_reading(
+    conn: sqlite3.Connection,
+    battery_id: str,
+    *,
+    taken_at: datetime | str | None = None,
+    voltage_V: float | None = None,
+    resistance_mOhm: float | None = None,
+    soc_pct: float | None = None,
+    status: str | None = None,
+    notes: str | None = None,
+) -> str:
+    """Record a Battery Beak check. Any reading may be left out."""
+    reading_id = str(ULID())
+    conn.execute(
+        """
+        INSERT INTO beak_reading (id, battery_id, taken_at, voltage_V, resistance_mOhm,
+                                  soc_pct, status, notes, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (reading_id, battery_id, to_utc_iso(taken_at), voltage_V, resistance_mOhm,
+         soc_pct, status, notes, utcnow_iso()),
+    )
+    return reading_id
+
+
+def list_beak_readings(conn: sqlite3.Connection, battery_id: str) -> list[BeakReading]:
+    """A battery's Beak readings, newest first."""
+    rows = conn.execute(
+        "SELECT * FROM beak_reading WHERE battery_id = ? ORDER BY taken_at DESC",
+        (battery_id,),
+    ).fetchall()
+    return [BeakReading.from_row(r) for r in rows]
+
+
+def latest_beak_readings(conn: sqlite3.Connection) -> dict[str, BeakReading]:
+    """battery id → its most recent Beak reading."""
+    rows = conn.execute(
+        """
+        SELECT * FROM beak_reading AS b
+        WHERE taken_at = (SELECT MAX(taken_at) FROM beak_reading WHERE battery_id = b.battery_id)
+        ORDER BY id
+        """
+    ).fetchall()
+    return {r["battery_id"]: BeakReading.from_row(r) for r in rows}
+
+
+def beak_statuses(conn: sqlite3.Connection) -> list[str]:
+    """Status words entered so far (the Beak's verdict, e.g. "Good")."""
+    rows = conn.execute(
+        "SELECT DISTINCT status FROM beak_reading WHERE status IS NOT NULL ORDER BY status"
+    ).fetchall()
+    return [r["status"] for r in rows]
+
+
+def delete_beak_reading(conn: sqlite3.Connection, reading_id: str) -> bool:
+    return conn.execute("DELETE FROM beak_reading WHERE id = ?", (reading_id,)).rowcount > 0
+
+
+def latest_run_activity(conn: sqlite3.Connection) -> dict[str, tuple[str | None, bool]]:
+    """battery id → (end of its latest finished run, whether a run is recording now)."""
+    rows = conn.execute(
+        """
+        SELECT battery_id,
+               MAX(CASE WHEN status != 'active' THEN COALESCE(ended_at, started_at) END) AS ended,
+               MAX(status = 'active') AS active
+        FROM discharge_session WHERE battery_id IS NOT NULL GROUP BY battery_id
+        """
+    ).fetchall()
+    return {r["battery_id"]: (r["ended"], bool(r["active"])) for r in rows}

@@ -198,6 +198,36 @@ def test_drop_since_previous_test_is_a_warning(conn):
     assert _by_label(conn)["B1"].change_pct is None
 
 
+def _rest_sample(conn, sid, volts):
+    """Add the BD380's 0 s sample: resting voltage, before the load comes on."""
+    conn.execute("UPDATE discharge_data SET elapsed_s = elapsed_s + 1 WHERE session_id = ?", (sid,))
+    db.insert_discharge_data(conn, sid, elapsed_s=0.0, voltage_mV=round(volts * 1000),
+                             current_mA=100, capacity_mAh=0, energy_mWh=0)
+
+
+def test_start_voltage_is_the_resting_first_sample(conn):
+    ids = _fleet(conn, 16.0, 16.0, 16.0)
+    _rest_sample(conn, db.list_full_tests(conn, ids[0])[0].id, 13.25)
+    h = _by_label(conn)
+    test = h["B0"].latest
+    assert h["B0"].start_V[test.id] == pytest.approx(13.25)
+    assert h["B0"].started_full(test) is True
+    assert h["B0"].warnings == []
+    # The model's first sample is already under load: no resting reading, no verdict.
+    assert h["B1"].latest.id not in h["B1"].start_V
+    assert h["B1"].started_full(h["B1"].latest) is None
+
+
+def test_low_start_voltage_is_a_warning(conn):
+    ids = _fleet(conn, 16.0, 16.0, 16.0)
+    sid = record(conn, ids[0], 2)
+    _rest_sample(conn, sid, 12.55)
+    h = health.battery_health(conn, db.get_battery_by_id(conn, ids[0]))
+    assert h.started_full(h.latest) is False
+    assert any("12.55 V" in w and "fully charged" in w for w in h.warnings)
+    assert h.rating == health.MATCH  # a warning, not a rating change
+
+
 def test_battery_health_single(conn):
     ids = _fleet(conn, 16.0, 16.0, 16.0, 3.0)
     h = health.battery_health(conn, db.get_battery_by_id(conn, ids[3]))

@@ -99,3 +99,46 @@ def percent(value: float | None, *, signed: bool = False) -> str:
 def sag_text(sag_V: float | None) -> str:
     """'+202 mV' below the reference (+ is worse), or '–'."""
     return "–" if sag_V is None else f"{round(sag_V * 1000):+d} mV"
+
+
+def _local(iso: str | None) -> datetime | None:
+    if not iso:
+        return None
+    try:
+        dt = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone()
+
+
+def _clock(dt: datetime) -> str:
+    return f"{dt:%I:%M %p}".lstrip("0").lower()
+
+
+def when(iso: str | None) -> str:
+    """Short, relative-to-today time: '2:15 pm', 'yesterday 6:30 pm', 'Dec 3'."""
+    dt = _local(iso)
+    if dt is None:
+        return "?"
+    days = (datetime.now().astimezone().date() - dt.date()).days
+    if days == 0:
+        return _clock(dt)
+    if days == 1:
+        return f"yesterday {_clock(dt)}"
+    return f"{dt:%b} {dt.day}" if dt.year == datetime.now().year else f"{dt:%Y-%m-%d}"
+
+
+def beak_text(reading) -> str:
+    """'Good · 16 mΩ · 13.52 V · 130% charge', leaving out what wasn't entered."""
+    if reading is None:
+        return ""
+    parts = [reading.status] if reading.status else []
+    if reading.resistance_mOhm is not None:
+        parts.append(f"{reading.resistance_mOhm:g} mΩ")
+    if reading.voltage_V is not None:
+        parts.append(f"{reading.voltage_V:.2f} V")
+    if reading.soc_pct is not None:
+        parts.append(f"{reading.soc_pct:g}% charge")
+    return " · ".join(parts) or "(no values)"

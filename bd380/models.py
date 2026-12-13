@@ -63,3 +63,27 @@ class DischargeSession:
     def from_row(cls, row: sqlite3.Row) -> DischargeSession:
         """Construct from a database row."""
         return cls(**dict(row))
+
+
+@dataclass
+class BeakReading:
+    """A Battery Beak check. Every reading is optional.
+
+    ``voltage_V`` is the Beak's V0 (no load), ``resistance_mOhm`` its Rint (shown in
+    ohms on the Beak), ``soc_pct`` its "Charge" (over 100% straight off the charger)
+    and ``status`` its verdict word, e.g. "Good".
+    """
+
+    id: str
+    battery_id: str
+    taken_at: str
+    voltage_V: Optional[float] = None
+    resistance_mOhm: Optional[float] = None
+    soc_pct: Optional[float] = None
+    status: Optional[str] = None
+    notes: Optional[str] = None
+    created_at: str = ""
+
+    @classmethod
+    def from_row(cls, row: sqlite3.Row) -> BeakReading:
+        return cls(**dict(row))

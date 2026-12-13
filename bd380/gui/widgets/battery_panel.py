@@ -26,6 +26,7 @@ from bd380 import db, health
 from bd380.models import Battery
 
 from ..formatting import RATING_COLORS, local_datetime, sag_text
+from .beak_dialog import BeakDialog
 
 
 class BatteryDialog(QDialog):
@@ -126,6 +127,7 @@ class BatteryPanel(QGroupBox):
     """
 
     battery_changed = Signal(object)  # Battery or None
+    log_changed = Signal(str)  # a Beak reading was recorded (message for the event log)
 
     def __init__(self, conn: sqlite3.Connection) -> None:
         super().__init__("Battery")
@@ -156,6 +158,15 @@ class BatteryPanel(QGroupBox):
         btn_row.addWidget(self.edit_btn)
         btn_row.addStretch()
         layout.addLayout(btn_row)
+
+        log_row = QHBoxLayout()
+        self.beak_btn = QPushButton("Beak…")
+        self.beak_btn.setToolTip("Enter a Battery Beak reading for the selected battery")
+        self.beak_btn.clicked.connect(self.record_beak)
+        self.beak_btn.setEnabled(False)
+        log_row.addWidget(self.beak_btn)
+        log_row.addStretch()
+        layout.addLayout(log_row)
 
     def refresh(self) -> None:
         """Reload batteries and their health badges, keeping the selection."""
@@ -225,6 +236,7 @@ class BatteryPanel(QGroupBox):
     def _update_title(self) -> None:
         battery = self.selected_battery
         self.edit_btn.setEnabled(battery is not None)
+        self.beak_btn.setEnabled(battery is not None)
         self.setTitle(f"Battery: {battery.label}" if battery else "Battery")
 
     def _on_battery_selected(self, current: QListWidgetItem | None, previous) -> None:
@@ -273,6 +285,24 @@ class BatteryPanel(QGroupBox):
             return
         self.refresh()
         self.battery_changed.emit(self.selected_battery)
+
+    # --- Beak readings ---
+
+    def record_beak(self) -> None:
+        battery = self.selected_battery
+        if not battery:
+            return
+        dialog = BeakDialog(battery.label, db.beak_statuses(self._conn), parent=self)
+        if dialog.exec() != QDialog.DialogCode.Accepted or dialog.is_empty():
+            return
+        try:
+            db.add_beak_reading(self._conn, battery.id, **dialog.values())
+            self._conn.commit()
+        except Exception as e:
+            QMessageBox.warning(self, "Beak reading", f"Failed to save the reading: {e}")
+            return
+        self.refresh()
+        self.log_changed.emit(f"Beak reading saved for {battery.label}")
 
     @property
     def batteries(self) -> list[Battery]:
